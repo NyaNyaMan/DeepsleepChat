@@ -6,14 +6,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+const rspackBin = path.join(root, 'node_modules', '@rspack', 'cli', 'bin', 'rspack.js')
 
 const result = spawnSync(
-  process.platform === 'win32' ? 'npx.cmd' : 'npx',
-  ['rspack', 'build', '-c', 'rspack.config.ts'],
+  process.execPath,
+  [rspackBin, 'build', '-c', 'rspack.config.ts'],
   {
     cwd: root,
     stdio: 'inherit',
-    shell: process.platform === 'win32',
     env: { ...process.env, NODE_ENV: 'production' },
   }
 )

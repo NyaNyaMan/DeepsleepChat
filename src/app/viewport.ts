@@ -31,10 +31,20 @@ const preventPageScroll = (event: TouchEvent) => {
   event.preventDefault()
 }
 
-/** 阻止移动端整页滚动，保留内部可滚动区域的滚动和双指缩放。 */
+const IS_IOS_WEBKIT =
+  typeof navigator !== 'undefined' &&
+  (/iP(ad|hone|od)/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
+
+/**
+ * 阻止移动端整页回弹滚动：
+ * - Android WebView / Chromium 已由 CSS `overscroll-behavior-y: none` 接管，不再挂非被动 touchmove
+ *   防止每次滑动逐层触发 getComputedStyle 导致主线程强制重排卡顿；
+ * - 仅在 iOS Safari 保留 touchmove 兜底。
+ */
 export const usePreventPageScroll = (enabled: boolean) => {
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || !IS_IOS_WEBKIT) {
       return
     }
     document.addEventListener('touchmove', preventPageScroll, { passive: false })

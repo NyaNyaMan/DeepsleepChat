@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { useTranslate } from '../../i18n/index.js'
 import { IconCloseOutline16 } from './icons.js'
 import { IconButton } from './IconButton.js'
+import { pushDismissHandler } from './backStack.js'
 import styles from './Modal.module.css'
 
 /** 当前打开的弹窗，后打开的在末尾；叠放时 Esc 只关闭最上层 */
@@ -36,6 +37,10 @@ export const Modal = ({
   useEffect(() => {
     const token = {}
     openModals.push(token)
+    const popBack = pushDismissHandler(() => {
+      onCloseRef.current()
+      return true
+    })
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && openModals.at(-1) === token) {
         onCloseRef.current()
@@ -43,6 +48,7 @@ export const Modal = ({
     }
     document.addEventListener('keydown', onKeyDown)
     return () => {
+      popBack()
       openModals.splice(openModals.indexOf(token), 1)
       document.removeEventListener('keydown', onKeyDown)
     }

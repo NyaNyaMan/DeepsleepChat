@@ -1,4 +1,4 @@
-import whaleLogo from '../../assets/whale.png'
+import whaleLogo from '../../assets/whale.webp'
 import { useIsMobile } from '../../app/viewport.js'
 import { useTranslate } from '../../i18n/index.js'
 import { ChatInput } from '../chatInput/ChatInput.js'

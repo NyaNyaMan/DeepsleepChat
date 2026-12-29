@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { ApiError } from '../../services/api/client.js'
 import {
@@ -9,29 +9,69 @@ import {
   type ImageParams,
   type ImageResolution,
 } from '../../services/image.js'
-import { MAX_REFS, addRefs, refLabel, removeRef, useImageRefs } from '../../services/imageRefs.js'
+import {
+  MAX_REFS,
+  addRefs,
+  refLabel,
+  removeRef,
+  useImageRefs,
+  type RefImage,
+} from '../../services/imageRefs.js'
 import { resolveRefPlan } from '../../services/image.js'
 import { startImageTask } from '../../services/imageTask.js'
 import { enhanceImagePrompt } from '../../services/models.js'
 import { useSettings } from '../../services/settings.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
+import { pushDismissHandler } from '../base/backStack.js'
 import { IconCloseOutline16, IconImageOutline16 } from '../base/icons.js'
 import { showToast } from '../base/toastState.js'
 import styles from './ImagePanel.module.css'
 
 const RESOLUTIONS: ImageResolution[] = ['1K', '2K', '4K']
+const EMPTY_REFS: RefImage[] = []
 
-/** 单张参考图上限，避免 data URL 过大拖慢请求 */
+/** 单张参考图上限，避免 data URL 过大拖慢请求；超限时自动压缩 */
 const MAX_REF_BYTES = 8 * 1024 * 1024
+const MAX_COMPRESSED_SIDE = 2048
 
-const readAsDataUrl = (file: File): Promise<string> =>
+const readAsDataUrl = (file: Blob): Promise<string> =>
   new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result ?? ''))
     reader.onerror = () => reject(reader.error ?? new Error('read failed'))
     reader.readAsDataURL(file)
   })
+
+/** 手机相册原图常超 8MB，超限时按长边 2048px 自动压缩成 JPEG，避免被静默丢弃 */
+const readRefImage = async (file: File): Promise<string> => {
+  if (file.size <= MAX_REF_BYTES) {
+    return readAsDataUrl(file)
+  }
+  const url = URL.createObjectURL(file)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error('decode failed'))
+      el.src = url
+    })
+    const scale = Math.min(1, MAX_COMPRESSED_SIDE / Math.max(img.naturalWidth, img.naturalHeight, 1))
+    const width = Math.max(1, Math.round(img.naturalWidth * scale))
+    const height = Math.max(1, Math.round(img.naturalHeight * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      throw new Error('canvas unavailable')
+    }
+    ctx.drawImage(img, 0, 0, width, height)
+    return canvas.toDataURL('image/jpeg', 0.88)
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
 
 /**
  * 会话内的生图面板（不弹独立窗口）：
@@ -53,12 +93,26 @@ export const ImagePanel = ({
   const imageModel = useSettings((state) => state.imageModel)
   // 参考图到底会不会真的发出去，直接照实告诉用户（面板每次打开都会重新计算）
   const refPlan = resolveRefPlan()
-  // 订阅参考图列表，保证增删后立即重绘
-  const refs = useImageRefs((state) => state.bySession[sessionId ?? 'new'] ?? [])
+  // 订阅参考图列表，保证增删后立即重绘（空值复用常量引用，避免每次重渲染创建新数组）
+  const refs = useImageRefs((state) => state.bySession[sessionId ?? 'new'] ?? EMPTY_REFS)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(
+    () =>
+      pushDismissHandler(() => {
+        onCloseRef.current()
+        return true
+      }),
+    []
+  )
 
   const [prompt, setPrompt] = useState(initialPrompt)
-  const [params, setParams] = useState<ImageParams>(DEFAULT_IMAGE_PARAMS)
+  const [params, setParams] = useState<ImageParams>(() => ({
+    ...DEFAULT_IMAGE_PARAMS,
+    extra: useSettings.getState().imageExtra,
+  }))
   const [advanced, setAdvanced] = useState(false)
   const [enhancing, setEnhancing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -95,11 +149,20 @@ export const ImagePanel = ({
       return
     }
     const items: { name: string; src: string }[] = []
+    let skipped = 0
     for (const file of files.slice(0, room)) {
-      if (!file.type.startsWith('image/') || file.size > MAX_REF_BYTES) {
+      if (!file.type.startsWith('image/')) {
+        skipped += 1
         continue
       }
-      items.push({ name: file.name, src: await readAsDataUrl(file) })
+      try {
+        items.push({ name: file.name, src: await readRefImage(file) })
+      } catch {
+        skipped += 1
+      }
+    }
+    if (skipped > 0 && items.length === 0) {
+      showToast({ key: 'imageRefUnreadable' })
     }
     addRefs(sessionId, items)
   }

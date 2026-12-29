@@ -2,24 +2,31 @@ package com.deepseek.chat;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.Context;
 import android.database.Cursor;
+import android.database.MatrixCursor;
 import android.net.Uri;
-import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.FileNotFoundException;
 
 /**
- * 把下载好的更新包暴露给系统安装器。
+ * 把校验通过的更新包从应用私有目录只读暴露给系统安装器。
  *
- * <p>项目没有引入 AndroidX，用不了 FileProvider，这里只实现读文件这一个用途：
+ * <p>项目未引入 AndroidX，这里只实现读单个固定文件与 OpenableColumns 查询：
  * 授权交给调用方的 FLAG_GRANT_READ_URI_PERMISSION，Provider 本身不导出。
  */
 public class UpdateFileProvider extends ContentProvider {
 
     static final String FILE_NAME = "chat-update.apk";
+    private static final String UPDATE_DIR = "updates";
     private static final String MIME = "application/vnd.android.package-archive";
+    private static final String[] DEFAULT_COLUMNS = {
+            OpenableColumns.DISPLAY_NAME,
+            OpenableColumns.SIZE
+    };
 
     static Uri uriFor(String packageName) {
         return new Uri.Builder()
@@ -29,6 +36,15 @@ public class UpdateFileProvider extends ContentProvider {
                 .build();
     }
 
+    static File privateApkFile(Context context) {
+        File dir = new File(context.getFilesDir(), UPDATE_DIR);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return new File(dir, FILE_NAME);
+    }
+
     @Override
     public boolean onCreate() {
         return true;
@@ -36,11 +52,14 @@ public class UpdateFileProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (getContext() == null) {
+        Context context = getContext();
+        if (context == null) {
             throw new FileNotFoundException("no context");
         }
-        File dir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-        File file = new File(dir == null ? getContext().getFilesDir() : dir, FILE_NAME);
+        File file = privateApkFile(context);
+        if (!file.isFile()) {
+            throw new FileNotFoundException("update apk missing");
+        }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
@@ -52,7 +71,31 @@ public class UpdateFileProvider extends ContentProvider {
     @Override
     public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs,
                         String sortOrder) {
-        return null;
+        Context context = getContext();
+        if (context == null) {
+            return null;
+        }
+        File file = privateApkFile(context);
+        String[] cols = (projection != null && projection.length > 0) ? projection : DEFAULT_COLUMNS;
+        String[] actualCols = new String[cols.length];
+        Object[] values = new Object[cols.length];
+        int count = 0;
+        for (String col : cols) {
+            if (OpenableColumns.DISPLAY_NAME.equals(col)) {
+                actualCols[count] = OpenableColumns.DISPLAY_NAME;
+                values[count++] = FILE_NAME;
+            } else if (OpenableColumns.SIZE.equals(col)) {
+                actualCols[count] = OpenableColumns.SIZE;
+                values[count++] = file.isFile() ? file.length() : 0L;
+            }
+        }
+        String[] trimmedCols = new String[count];
+        Object[] trimmedValues = new Object[count];
+        System.arraycopy(actualCols, 0, trimmedCols, 0, count);
+        System.arraycopy(values, 0, trimmedValues, 0, count);
+        MatrixCursor cursor = new MatrixCursor(trimmedCols, 1);
+        cursor.addRow(trimmedValues);
+        return cursor;
     }
 
     @Override

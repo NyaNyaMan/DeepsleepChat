@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 12
+const DB_VERSION = 13
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -13,11 +13,13 @@ export type StoredFile = {
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
 
-/** 产物库：生成过的图片，按会话无关的全局列表保存 */
+/** 产物库：生成过的图片，按会话无关的全局列表保存（生图不随对话历史导出迁移） */
 export type StoredArtifact = {
   id: string
-  /** 图片地址：data: URL 或远程 URL */
+  /** 远程 URL 或兼容旧数据的 data: URL；已落 imageBlobs 时为空串 */
   src: string
+  /** IndexedDB imageBlobs 表主键，与会话里的 ImagePart 共享同一份二进制 Blob */
+  blobId?: string
   prompt: string
   size: string
   model: string
@@ -27,6 +29,8 @@ export type StoredArtifact = {
 
 interface ChatDB extends DBSchema {
   artifacts: { key: string; value: StoredArtifact }
+  /** 生图原件二进制 Blob，与对话附件 files 隔离，清空/导入对话历史时不受影响 */
+  imageBlobs: { key: string; value: StoredFile }
   /** 当前使用的会话，界面读写都在这里 */
   sessions: { key: string; value: Session }
   sessionSummaries: {
@@ -76,6 +80,7 @@ const getDB = () =>
         'sessionsStaging',
         'filesStaging',
         'artifacts',
+        'imageBlobs',
       ] as const) {
         if (!db.objectStoreNames.contains(name)) {
           db.createObjectStore(name, { keyPath: 'id' })
@@ -87,6 +92,14 @@ const getDB = () =>
       if (!summaries.indexNames.contains('fileIds')) {
         summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
       }
+    },
+    blocking(_currentVersion, _blockedVersion, event) {
+      const target = event.target as IDBDatabase | null
+      target?.close()
+      dbPromise = null
+    },
+    terminated() {
+      dbPromise = null
     },
   }).catch((error: unknown) => {
     // 打开失败后允许界面重试，避免一直复用已拒绝的 Promise。
@@ -185,6 +198,17 @@ export const loadArtifacts = async (): Promise<StoredArtifact[]> => {
 
 export const deleteArtifact = async (id: string): Promise<void> => {
   await (await getDB()).delete('artifacts', id)
+}
+
+export const saveImageBlob = async (id: string, blob: Blob): Promise<void> => {
+  await (await getDB()).put('imageBlobs', { id, blob })
+}
+
+export const loadImageBlob = async (id: string): Promise<Blob | undefined> =>
+  (await (await getDB()).get('imageBlobs', id))?.blob
+
+export const deleteImageBlob = async (id: string): Promise<void> => {
+  await (await getDB()).delete('imageBlobs', id)
 }
 
 export const loadFile = async (id: string): Promise<Blob | undefined> =>

@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,6 +18,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.ConsoleMessage;
 import android.webkit.MimeTypeMap;
@@ -46,20 +48,33 @@ import java.util.Set;
  * 应用唯一的界面容器：把打包进 assets 的网页界面装进 WebView。
  *
  * <p>页面通过 https://appassets.local/ 这个虚拟域名加载，请求全部由 {@link #serveAsset(Uri)}
- * 就地读取 assets，不经网络、也不需要本地起服务。使用 https origin 而非 file:// 的原因是
- * 聊天记录依赖 IndexedDB、API Key 依赖 localStorage，file:// 属于不透明来源，这些能力会被禁用。
+ * 就地读取 assets，不经网络、也不需要本地起服务。
  */
 public class MainActivity extends Activity {
 
     private static final String TAG = "ChatDemo";
     private static final String APP_HOST = "appassets.local";
-    private static final String START_URL = "https://" + APP_HOST + "/index.html";
+    private static final String APP_ORIGIN = "https://" + APP_HOST;
+    private static final String START_URL = APP_ORIGIN + "/index.html";
     private static final String ASSET_ROOT = "www";
+    private static final String ENTRY_CSP =
+            "default-src 'self'; "
+                    + "script-src 'self'; "
+                    + "style-src 'self' 'unsafe-inline'; "
+                    + "img-src 'self' https: data: blob:; "
+                    + "font-src 'self' data:; "
+                    + "media-src 'self' blob: data:; "
+                    + "connect-src 'self' https: data: blob:; "
+                    + "frame-src 'none'; "
+                    + "object-src 'none'; "
+                    + "base-uri 'none'";
+
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_MIC = 1002;
     /** 网页点击语音按钮时，先由原生申请系统权限（见 HostBridge#ensureMicPermission） */
     private static final int REQ_MIC_PREFLIGHT = 1003;
 
+    private FrameLayout rootLayout;
     private WebView webView;
     private View splashView;
     private ValueCallback<Uri[]> filePathCallback;
@@ -68,6 +83,8 @@ public class MainActivity extends Activity {
     private boolean webViewPaused;
     private HostBridge bridge;
     private UpdateManager updateManager;
+    private Runnable splashFallback;
+    private Runnable restoreCheck;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,13 +99,14 @@ public class MainActivity extends Activity {
         } else {
             webView.loadUrl(START_URL);
             // 兜底：网页脚本异常时也不要让启动图一直停留
-            webView.postDelayed(() -> hideSplash(0), 8000);
+            splashFallback = () -> hideSplash(0);
+            webView.postDelayed(splashFallback, 8000);
         }
     }
 
     /** 进程被系统回收后恢复会话，缓存页面可能已失效，检测到空白就重新加载本地页面。 */
     private void ensureRestoredPageRendered() {
-        webView.postDelayed(() -> {
+        restoreCheck = () -> {
             if (webView == null) {
                 return;
             }
@@ -100,25 +118,35 @@ public class MainActivity extends Activity {
                             webView.loadUrl(START_URL);
                         }
                     });
-        }, 2000);
+        };
+        webView.postDelayed(restoreCheck, 3000);
     }
 
     // ---------------------------------------------------------------- 视图
 
     private void createViews() {
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(getColor(R.color.window_background));
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(getColor(R.color.window_background));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 适配 Android 15/16 Edge-to-Edge：按系统栏与软键盘插槽动态留白，避免顶栏/输入栏被遮挡
+            rootLayout.setOnApplyWindowInsetsListener((view, insets) -> {
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
+        }
 
         webView = new WebView(this);
         webView.setBackgroundColor(getColor(R.color.window_background));
-        root.addView(webView, new FrameLayout.LayoutParams(
+        rootLayout.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         splashView = createSplashView();
-        root.addView(splashView, new FrameLayout.LayoutParams(
+        rootLayout.addView(splashView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        setContentView(root);
+        setContentView(rootLayout);
     }
 
     /** 启动图：与应用同色背景 + 品牌图标，网页首帧可见后淡出，避免白屏闪烁。 */
@@ -157,14 +185,17 @@ public class MainActivity extends Activity {
 
     @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView() {
+        if (BuildConfig.DEBUG) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         // 聊天记录（IndexedDB）与设置（localStorage）依赖这两项
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
-        // 只在虚拟域名下读取 assets，不允许页面直接读本地文件
+        // 只在虚拟域名下读取 assets，不允许页面直接读本地文件或任意 content:// Provider
         settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true);
+        settings.setAllowContentAccess(false);
         // 朗读/提示音在用户点击后播放，不需要再要一次手势
         settings.setMediaPlaybackRequiresUserGesture(false);
         // 整页缩放会打乱固定视口布局，页面自身处理滚动
@@ -190,6 +221,12 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(bridge, "AndroidHost");
     }
 
+    private static boolean isAppOrigin(Uri uri) {
+        return uri != null
+                && "https".equalsIgnoreCase(uri.getScheme())
+                && APP_HOST.equalsIgnoreCase(uri.getHost());
+    }
+
     private class ChatWebViewClient extends WebViewClient {
 
         @Override
@@ -206,10 +243,12 @@ public class MainActivity extends Activity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
-            if (APP_HOST.equalsIgnoreCase(uri.getHost())) {
+            if (isAppOrigin(uri)) {
                 return false;
             }
-            openExternal(uri);
+            if (request.isForMainFrame()) {
+                openExternal(uri);
+            }
             return true;
         }
 
@@ -245,7 +284,9 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean onConsoleMessage(ConsoleMessage message) {
-            Log.d(TAG, message.message() + " (" + message.lineNumber() + ")");
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, message.message() + " (" + message.lineNumber() + ")");
+            }
             return true;
         }
     }
@@ -253,7 +294,7 @@ public class MainActivity extends Activity {
     // --------------------------------------------------------- assets 服务
 
     private WebResourceResponse serveAsset(Uri uri) {
-        if (uri == null || !APP_HOST.equalsIgnoreCase(uri.getHost())) {
+        if (!isAppOrigin(uri)) {
             return null;
         }
         String path = uri.getPath();
@@ -286,9 +327,12 @@ public class MainActivity extends Activity {
         try {
             InputStream stream = getAssets().open(ASSET_ROOT + "/" + path);
             Map<String, String> headers = new HashMap<>();
-            // 产物文件名带内容哈希，可长期缓存；入口页不缓存，升级后立即生效
+            // 产物文件名带内容哈希，可长期缓存；入口页不缓存并附加严格 CSP
             headers.put("Cache-Control",
                     path.startsWith("static/") ? "public, max-age=31536000, immutable" : "no-cache");
+            if ("index.html".equals(path)) {
+                headers.put("Content-Security-Policy", ENTRY_CSP);
+            }
             return new WebResourceResponse(mime, isTextual(mime) ? "utf-8" : null,
                     200, "OK", headers, stream);
         } catch (IOException e) {
@@ -386,7 +430,6 @@ public class MainActivity extends Activity {
                         mime = value.contains("/") ? value : null;
                     }
                     if (mime == null) {
-                        // 有系统不认识的扩展名时放开为任意文件，交由页面按扩展名校验
                         unknownType = true;
                     } else {
                         mimes.add(mime);
@@ -431,8 +474,12 @@ public class MainActivity extends Activity {
         filePathCallback = null;
     }
 
-    /** 语音输入：网页申请麦克风时按需弹权限，拒绝后网页收到拒绝并给出提示。 */
+    /** 语音输入：仅允许本应用来源申请麦克风，按需弹权限。 */
     private void handlePermissionRequest(PermissionRequest request) {
+        if (!isAppOrigin(request.getOrigin())) {
+            request.deny();
+            return;
+        }
         boolean wantsAudio = false;
         for (String resource : request.getResources()) {
             if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
@@ -477,20 +524,12 @@ public class MainActivity extends Activity {
         pendingAudioRequest = null;
     }
 
-    /**
-     * 点击语音按钮时，网页先通过桥接调用这里拿到系统麦克风权限，再去 getUserMedia。
-     *
-     * <p>顺序很重要：如果先由 WebView 发起采集请求、再由原生弹系统权限框，
-     * Activity 会先进入 paused（本类会把 WebView 一并暂停），挂起的采集请求可能被中断，
-     * 网页侧只会收到一个笼统的失败。先把权限谈妥，后面的采集就不会再被打断。
-     */
     void requestMicForWeb() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             notifyMicResult(true);
             return;
         }
         if (micPermissionPending) {
-            // 正在等用户点系统弹窗，结果会在 onRequestPermissionsResult 里回传
             return;
         }
         micPermissionPending = true;
@@ -507,11 +546,12 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------- 其它
 
-    /** 系统返回键先交给页面：可收起抽屉、关闭弹层，页面不处理时再退出。 */
+    /** 系统返回键先交给页面浮层栈；根页面退到后台而非 finish()，避免杀掉正在进行的对话或生图。 */
     @Override
+    @SuppressWarnings("deprecation")
     public void onBackPressed() {
         if (webView == null) {
-            super.onBackPressed();
+            moveTaskToBack(false);
             return;
         }
         webView.evaluateJavascript(
@@ -519,7 +559,7 @@ public class MainActivity extends Activity {
                         + "catch(e){return '0'}})()",
                 value -> {
                     if (!"\"1\"".equals(value)) {
-                        finish();
+                        moveTaskToBack(false);
                     }
                 });
     }
@@ -544,10 +584,16 @@ public class MainActivity extends Activity {
     }
 
     /** 状态栏/导航栏跟随页面深浅色，由网页在主题变化时回调。 */
+    @SuppressWarnings("deprecation")
     void applyBarColors(int color, boolean dark) {
+        if (rootLayout != null) {
+            rootLayout.setBackgroundColor(color);
+        }
         Window window = getWindow();
-        window.setStatusBarColor(color);
-        window.setNavigationBarColor(color);
+        if (Build.VERSION.SDK_INT < 35) {
+            window.setStatusBarColor(color);
+            window.setNavigationBarColor(color);
+        }
         View decor = window.getDecorView();
         boolean lightIcons = !dark;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -561,12 +607,9 @@ public class MainActivity extends Activity {
             int flags = decor.getSystemUiVisibility();
             if (lightIcons) {
                 flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            } else {
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            }
-            if (lightIcons) {
                 flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             } else {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                 flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             }
             decor.setSystemUiVisibility(flags);
@@ -589,21 +632,21 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        // 系统权限弹窗会让 Activity 进入 paused；此时不要连带暂停 WebView，
-        // 否则正在等待授权的语音采集会被中断成"语音识别失败"。
         boolean waitingForPermission = micPermissionPending || pendingAudioRequest != null;
         if (webView != null && !waitingForPermission) {
             webView.onPause();
             webViewPaused = true;
-        }
-        if (bridge != null) {
-            bridge.abortPendingSave();
         }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (micPermissionPending
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            micPermissionPending = false;
+            notifyMicResult(true);
+        }
         if (webView != null && webViewPaused) {
             webView.onResume();
             webViewPaused = false;
@@ -612,17 +655,40 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (filePathCallback != null) {
+            filePathCallback.onReceiveValue(null);
+            filePathCallback = null;
+        }
+        if (pendingAudioRequest != null) {
+            pendingAudioRequest.deny();
+            pendingAudioRequest = null;
+        }
+        if (splashView != null) {
+            splashView.animate().cancel();
+            splashView = null;
+        }
         if (bridge != null) {
             bridge.shutdown();
+            bridge = null;
         }
         if (updateManager != null) {
             updateManager.release();
+            updateManager = null;
         }
         if (webView != null) {
+            if (splashFallback != null) {
+                webView.removeCallbacks(splashFallback);
+            }
+            if (restoreCheck != null) {
+                webView.removeCallbacks(restoreCheck);
+            }
             webView.removeJavascriptInterface("AndroidHost");
             webView.stopLoading();
             webView.setWebChromeClient(null);
             webView.setWebViewClient(null);
+            if (webView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) webView.getParent()).removeView(webView);
+            }
             webView.destroy();
             webView = null;
         }

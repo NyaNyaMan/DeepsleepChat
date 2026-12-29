@@ -116,7 +116,9 @@ export const resolveEndpoint = (): ResolvedEndpoint => {
   const baseUrl = trimEnd(apiBaseUrl.trim() || preset.baseUrl)
   const protocol = apiProtocol || preset.protocol
   const model = apiModel.trim() || preset.model
-  const native = preset.native && protocol === 'anthropic'
+  // 只有未覆写到第三方地址（或显式指向 /anthropic）时才视为 DeepSeek 官方原生接口
+  const isNativeBase = !apiBaseUrl.trim() || /\/anthropic(\/v1)?$/i.test(baseUrl)
+  const native = preset.native && protocol === 'anthropic' && isNativeBase
   const origin = native ? nativeOrigin(baseUrl) : ''
 
   return {
@@ -126,7 +128,7 @@ export const resolveEndpoint = (): ResolvedEndpoint => {
     model,
     chatUrl: protocol === 'anthropic' ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`,
     filesBase: native ? `${baseUrl}/files` : null,
-    modelsUrl: native ? `${origin}/models` : null,
+    modelsUrl: native ? `${origin}/models` : baseUrl ? `${baseUrl}/models` : null,
     speechBase: native ? `${origin}/v1/tools` : null,
   }
 }

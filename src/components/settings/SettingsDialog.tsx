@@ -74,8 +74,12 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
 
 const SettingsContent = () => {
   const t = useTranslate()
-  // 打开时按调用方指定的分组选中，之后在弹窗内切换
-  const [section, setSection] = useState(() => useSettingsDialog.getState().section)
+  const requestedSection = useSettingsDialog((state) => state.section)
+  // 打开时按调用方指定的分组选中，外部再次指定分组时同步切换
+  const [section, setSection] = useState(requestedSection)
+  useEffect(() => {
+    setSection(requestedSection)
+  }, [requestedSection])
   // 切换分组不丢失正在输入的 API Key 与导入状态
   const apiKeyEditor = useApiKeyEditor()
   const historyImport = useHistoryImport()

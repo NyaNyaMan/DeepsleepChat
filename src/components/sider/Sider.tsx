@@ -1,4 +1,4 @@
-import wordmarkUrl from '../../assets/wordmark.png'
+import wordmarkUrl from '../../assets/wordmark.webp'
 import clsx from 'clsx'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
@@ -10,6 +10,7 @@ import type { SessionSummary } from '../../services/chat/types.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
 import { Modal } from '../base/Modal.js'
+import { pushDismissHandler } from '../base/backStack.js'
 import { showToast } from '../base/toastState.js'
 import { openSettings } from '../settings/settingsDialogState.js'
 import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
@@ -141,9 +142,18 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   )
 }
 
-/** 移动端抽屉：浮在页面上方，点空白区域关闭。 */
+/** 移动端抽屉：浮在页面上方，点空白区域或按返回键关闭。 */
 export const MobileSider = () => {
   const open = useMobileSider((state) => state.open)
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+    return pushDismissHandler(() => {
+      closeMobileSider()
+      return true
+    })
+  }, [open])
   if (!open) {
     return null
   }

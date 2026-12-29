@@ -63,6 +63,12 @@
   }
 }
 
+@media (hover: none) {
+  .attachment .remove {
+    opacity: 1;
+  }
+}
+
 .uploading {
   position: absolute;
   inset: 0;

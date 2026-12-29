@@ -35,3 +35,9 @@
   margin: 0 auto;
   padding-bottom: 24px;
 }
+
+/* 长对话跳过视口外消息的布局与绘制，降低移动端滚动开销 */
+.column > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}

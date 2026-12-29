@@ -7,6 +7,7 @@ import { ACCEPT_FILE_EXTS } from './uploadExts.js'
 
 /** 允许上传的扩展名，按扩展名白名单过滤，清单见 uploadExts.ts */
 export const ACCEPTED_EXTS = ACCEPT_FILE_EXTS
+const ACCEPTED_EXT_SET = new Set(ACCEPT_FILE_EXTS.map((ext) => ext.toLowerCase()))
 /** 选择文件对话框的过滤条件 */
 export const ACCEPT = ACCEPTED_EXTS.map((ext) => `.${ext}`).join(',')
 /** 单文件大小上限与 Files API 一致 */
@@ -23,7 +24,7 @@ export const getFileExt = (name: string) => {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : ''
 }
 
-export const isAcceptedExt = (name: string) => ACCEPTED_EXTS.includes(getFileExt(name))
+export const isAcceptedExt = (name: string) => ACCEPTED_EXT_SET.has(getFileExt(name))
 
 /** 需要服务端做版面解析的文档；其余非图片文件（纯文本、代码、表格、电子书）无需解析 */
 const LAYOUT_RECOGNITION_EXTS = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx'])
@@ -200,14 +201,38 @@ export const uploadAttachment = (
       }
       throw error
     })
-    .finally(() => pending.delete(id))
+    .finally(() => {
+      if (pending.get(id)?.controller === controller) {
+        pending.delete(id)
+      }
+    })
   pending.set(id, { promise, controller })
   return promise
 }
 
 export const cancelUpload = (id: string) => {
-  pending.get(id)?.controller.abort()
+  const entry = pending.get(id)
+  if (entry) {
+    pending.delete(id)
+    entry.controller.abort()
+  }
   setTask(id, null)
+}
+
+/** 清理已归档或不再需要的上传任务记录，避免内存无限增长 */
+export const clearUploadTasks = (ids?: Iterable<string>) => {
+  if (!ids) {
+    for (const entry of pending.values()) {
+      entry.controller.abort()
+    }
+    pending.clear()
+    useUploads.setState({ tasks: {} })
+    return
+  }
+  const removeSet = new Set(ids)
+  useUploads.setState((state) => ({
+    tasks: Object.fromEntries(Object.entries(state.tasks).filter(([key]) => !removeSet.has(key))),
+  }))
 }
 
 /** 各扩展名对应的 MIME：部分系统（如 Windows）给不出 file.type，按扩展名补齐 */
@@ -217,6 +242,12 @@ const MIME_BY_EXT: Record<string, string> = {
   jpeg: 'image/jpeg',
   gif: 'image/gif',
   webp: 'image/webp',
+  bmp: 'image/bmp',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
 }
 
 /** 取文件的 MIME：优先用浏览器给出的类型，缺失时按扩展名推断 */

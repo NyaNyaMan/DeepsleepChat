@@ -19,6 +19,8 @@ const MIN_TURN_LENGTH = 6
 const TURN_CLIP = 800
 
 let lastLearnAt = 0
+/** 清空或关闭记忆时递增，防止在途请求在用户禁用/清空后再把旧结果写回 */
+let memoryEpoch = 0
 
 /** 归一化后比较，避免「用户喜欢喝咖啡」与「用户喜欢喝咖啡。」重复入库 */
 const normalize = (text: string) =>
@@ -52,10 +54,14 @@ export const addMemory = (text: string) => {
 }
 
 export const removeMemory = (id: string) => {
+  memoryEpoch += 1
   setMemories(useSettings.getState().memories.filter((item) => item.id !== id))
 }
 
-export const clearMemories = () => setMemories([])
+export const clearMemories = () => {
+  memoryEpoch += 1
+  setMemories([])
+}
 
 const EXTRACT_SYSTEM_ZH =
   '你负责维护一份关于用户的长期画像。只输出 JSON 字符串数组，不要输出解释，也不要使用代码块标记。'
@@ -91,25 +97,39 @@ const buildPrompt = (question: string, answer: string, known: string[], english:
   ].join('\n')
 }
 
-/** 解析模型返回的数组，容忍代码块与「- 」列表这类不规范输出 */
-const parseList = (raw: string): string[] => {
+/** 严格解析模型返回的 JSON 字符串数组（允许外层代码块包裹），拒绝把散文解释/报错存为记忆 */
+export const parseMemoryList = (raw: string): string[] => {
   const cleaned = raw
     .trim()
-    .replace(/^```(?:json)?/i, '')
-    .replace(/```$/, '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
     .trim()
-  try {
-    const parsed: unknown = JSON.parse(cleaned)
-    if (Array.isArray(parsed)) {
-      return parsed.filter((item): item is string => typeof item === 'string')
+  const tryParse = (input: string): string[] | null => {
+    try {
+      const parsed: unknown = JSON.parse(input)
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0)
+          .slice(0, 3)
+      }
+    } catch {
+      return null
     }
-  } catch {
-    // 落到按行解析
+    return null
   }
-  return cleaned
-    .split('\n')
-    .map((line) => line.replace(/^[\s\-*\d.、]+/, '').trim())
-    .filter((line) => line && !line.startsWith('[') && !line.startsWith(']'))
+  const direct = tryParse(cleaned)
+  if (direct !== null) {
+    return direct
+  }
+  // 容忍模型在 JSON 数组前后附带少量说明文字，但只提取其中的 JSON 数组
+  const bracketStart = cleaned.indexOf('[')
+  const bracketEnd = cleaned.lastIndexOf(']')
+  if (bracketStart !== -1 && bracketEnd > bracketStart) {
+    return tryParse(cleaned.slice(bracketStart, bracketEnd + 1)) ?? []
+  }
+  return []
 }
 
 /**
@@ -117,7 +137,7 @@ const parseList = (raw: string): string[] => {
  * 抽取失败不影响对话本身。
  */
 export const learnFromTurn = async (question: string, answer: string): Promise<void> => {
-  const { memoryEnabled, apiKey, memories, locale } = useSettings.getState()
+  const { memoryEnabled, apiKey, memories, locale, activeProfileId } = useSettings.getState()
   if (!memoryEnabled || !apiKey || !answer.trim()) {
     return
   }
@@ -128,8 +148,7 @@ export const learnFromTurn = async (question: string, answer: string): Promise<v
   if (now - lastLearnAt < LEARN_COOLDOWN_MS) {
     return
   }
-  lastLearnAt = now
-
+  const epoch = memoryEpoch
   const english = locale === 'en-US'
   try {
     const raw = await completeText(apiKey, {
@@ -142,12 +161,21 @@ export const learnFromTurn = async (question: string, answer: string): Promise<v
       ),
       maxTokens: 400,
     })
-    const texts = parseList(raw)
+    lastLearnAt = Date.now()
+    const current = useSettings.getState()
+    if (
+      !current.memoryEnabled ||
+      epoch !== memoryEpoch ||
+      current.activeProfileId !== activeProfileId
+    ) {
+      return
+    }
+    const texts = parseMemoryList(raw)
     if (texts.length > 0) {
       // 用最新快照合并，避免覆盖这期间用户手动增删的结果
-      setMemories(mergeMemories(useSettings.getState().memories, texts))
+      setMemories(mergeMemories(current.memories, texts))
     }
   } catch {
-    // 忽略：下次对话再试
+    // 失败不消耗冷却时间，下次对话再试
   }
 }

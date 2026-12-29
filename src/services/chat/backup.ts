@@ -1,6 +1,6 @@
 import { formatDate } from '../../utils/format.js'
 import * as db from './db.js'
-import { replaceHistory, useChatStore } from './store.js'
+import { replaceHistory, settleInterrupted, useChatStore } from './store.js'
 import type { Session } from './types.js'
 
 export { BackupError } from './history/errors.js'
@@ -16,7 +16,7 @@ const enqueueBackup = <T>(run: () => Promise<T>): Promise<T> => {
 
 const backupFileName = (date: Date) => `deepseek_data-${formatDate(date)}.zip`
 
-/** 导出为历史会话导出格式的 ZIP，可再次导入。 */
+/** 导出为历史会话导出格式的 ZIP，可再次导入（仅包含对话与附件，不包含 API Key 或生图产物）。 */
 export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
   enqueueBackup(async () => {
     // 列表和已加载内容保留导出开始时的快照；未打开的会话逐条读取，不填满详情缓存。
@@ -27,10 +27,11 @@ export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
           ? sessionCache[summary.id]
           : await db.loadSession(summary.id)
         if (!session) {
-          throw new Error(`History session disappeared during export: ${summary.id}`)
+          // 导出过程中某条会话被删除时跳过，不中断其余会话导出
+          continue
         }
-        // 详情读取期间可能重命名，归档标题与开始时的列表保持一致。
-        yield { ...session, ...summary }
+        // 详情读取期间可能重命名，归档标题与开始时的列表保持一致；进行中的回复按已停止收尾。
+        yield settleInterrupted({ ...session, ...summary })
       }
     }
     const { exportArchive } = await import('./history/exportArchive.js')

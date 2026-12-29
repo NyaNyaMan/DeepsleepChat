@@ -66,8 +66,10 @@ export type TextPart = {
 /** 会话内的生图结果：地址 + 当时的提示词与参数，便于保存、重试或作为参考图 */
 export type ImagePart = {
   type: 'image'
-  /** 远程地址或 data: URL；pending 时为空串 */
+  /** 远程地址或兼容历史消息的 data: URL；已落 Blob 存储或 pending 时为空串 */
   url: string
+  /** 存入 IndexedDB imageBlobs 表的二进制原件 ID，避免巨型 base64 污染会话 JSON */
+  blobId?: string
   prompt: string
   size?: string
   /** 生成中 / 完成 / 失败，缺省视为完成（历史消息） */

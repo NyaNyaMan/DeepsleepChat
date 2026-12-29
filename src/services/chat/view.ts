@@ -183,6 +183,7 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
 
   const registry = new SourceRegistry()
   const searchResults: Source[] = []
+  const searchResultSet = new Set<Source>()
   const steps: Step[] = []
   const mergedSearch = new Map<ServerToolKind, SearchStep>()
   let mergedThinking: ThinkingStep | null = null
@@ -198,7 +199,8 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
       for (const item of result.content) {
         if (item.type === 'web_search_result') {
           const source = registry.add(item.url, item.title, item.page_age, item)
-          if (!searchResults.includes(source)) {
+          if (!searchResultSet.has(source)) {
+            searchResultSet.add(source)
             searchResults.push(source)
           }
         }
@@ -285,7 +287,13 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
         : mergedSearch.get(kind)
       if (target) {
         target.queries.push(...queries)
-        target.results.push(...found.filter((source) => !target.results.includes(source)))
+        const existing = new Set(target.results)
+        for (const source of found) {
+          if (!existing.has(source)) {
+            existing.add(source)
+            target.results.push(source)
+          }
+        }
         target.status = mergeStatus([target.status, status])
       } else {
         const step: SearchStep = {
@@ -346,12 +354,14 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
   }
 }
 
-/** 思考总用时（秒）：各思考块用时之和，至少 1 秒；有块缺少用时时返回 null。 */
+/** 思考总用时（秒）：各思考块用时之和，至少 1 秒；无思考块或有块缺少用时时返回 null。 */
 export const getTotalThinkingSeconds = (steps: Step[], now: number) => {
   let total = 0
+  let count = 0
   for (const step of steps) {
     if (step.type === 'thinking') {
       for (const block of step.blocks) {
+        count += 1
         if (block.elapsedSeconds !== undefined) {
           total += block.elapsedSeconds * 1000
           continue
@@ -363,7 +373,7 @@ export const getTotalThinkingSeconds = (steps: Step[], now: number) => {
       }
     }
   }
-  return Math.max(1, Math.round(total / 1000))
+  return count === 0 ? null : Math.max(1, Math.round(total / 1000))
 }
 
 /** 折叠区标题 */

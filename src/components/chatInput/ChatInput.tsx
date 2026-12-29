@@ -38,6 +38,7 @@ import { ensureApiKey, openSettings } from '../settings/settingsDialogState.js'
 import { DragMask, useFileDrop } from './DragMask.js'
 import { showToast } from '../base/toastState.js'
 import { ACCEPT, useUploads } from '../../services/attachments.js'
+import { supportsNativeFeatures } from '../../services/api/providers.js'
 import { DraftAttachments } from './DraftAttachments.js'
 import { imageReady } from '../../services/image.js'
 import { ImagePanel } from '../image/ImagePanel.js'
@@ -111,7 +112,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
     },
     [sessionId]
   )
-  const dragging = useFileDrop(acceptFiles)
+  const dragging = useFileDrop(acceptFiles, !isMobile)
 
   /** 输入区两种形态：键盘打字 / 按住说话，与截图的切换按钮对应 */
   const [voiceMode, setVoiceMode] = useState(false)
@@ -317,7 +318,13 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                 }
               }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                if (
+                  event.key === 'Enter' &&
+                  !event.shiftKey &&
+                  !isMobile &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229
+                ) {
                   event.preventDefault()
                   send()
                 }
@@ -390,6 +397,10 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
               tooltip={voiceMode ? t('keyboardInput') : t('voiceInput')}
               disabled={!voice.available}
               onClick={() => {
+                if (!supportsNativeFeatures()) {
+                  showToast({ key: 'apiNativeOnly' })
+                  return
+                }
                 if (voice.status !== 'idle') {
                   voice.cancel()
                 }
@@ -403,7 +414,15 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
               icon={<IconPaperclipOutline16 />}
               tooltip={t('uploadFile')}
               disabled={importingHistory}
-              onClick={() => ensureApiKey() && fileInputRef.current?.click()}
+              onClick={() => {
+                if (!supportsNativeFeatures()) {
+                  showToast({ key: 'apiNativeOnly' })
+                  return
+                }
+                if (ensureApiKey()) {
+                  fileInputRef.current?.click()
+                }
+              }}
             />
             <input
               ref={fileInputRef}

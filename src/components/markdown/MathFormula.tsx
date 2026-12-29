@@ -35,7 +35,14 @@ const useMathHtml = (input: string, isInline: boolean): MathHtmlResult => {
     try {
       const [prefix, suffix] = KATEX_WRAPPER[isInline ? 'inline' : 'display']
       const html = katex
-        .renderToString(input, { throwOnError: true, strict: false, displayMode: !isInline })
+        .renderToString(input, {
+          throwOnError: true,
+          strict: false,
+          displayMode: !isInline,
+          trust: false,
+          maxExpand: 200,
+          maxSize: 10,
+        })
         .slice(prefix.length, -suffix.length)
       const result = { html, renderMode: 'katex' } as const
       previousResultRef.current = result

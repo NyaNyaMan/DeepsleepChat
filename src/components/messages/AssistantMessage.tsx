@@ -11,6 +11,7 @@ import type {
   ImagePart,
 } from '../../services/chat/types.js'
 import { openSettings } from '../settings/settingsDialogState.js'
+import { ErrorBoundary } from '../base/ErrorBoundary.js'
 import { IconButton } from '../base/IconButton.js'
 import { Button } from '../base/Button.js'
 import { Markdown } from '../markdown/Markdown.js'
@@ -76,14 +77,18 @@ export const AssistantMessage = memo(function AssistantMessage({
         <GeneratedImage key={`${message.id}-image-${index}`} block={block} sessionId={sessionId} />
       ))}
       {answer ? (
-        <Markdown
-          className="ds-assistant-message-main-content"
-          content={answer.markdown}
-          loading={streaming}
-          cacheKey={message.id}
-          disableLink={false}
-          sources={view.sources}
-        />
+        <ErrorBoundary
+          fallback={<div style={{ whiteSpace: 'pre-wrap' }}>{answer.text}</div>}
+        >
+          <Markdown
+            className="ds-assistant-message-main-content"
+            content={answer.markdown}
+            loading={streaming}
+            cacheKey={message.id}
+            disableLink={false}
+            sources={view.sources}
+          />
+        </ErrorBoundary>
       ) : null}
       {waiting ? (
         <div className={styles.waiting}>
@@ -111,7 +116,7 @@ export const AssistantMessage = memo(function AssistantMessage({
                 <button
                   type="button"
                   className={styles.noticeAction}
-                  onClick={() => openSettings('data')}
+                  onClick={() => openSettings('api')}
                 >
                   {t('changeApiKey')}
                 </button>

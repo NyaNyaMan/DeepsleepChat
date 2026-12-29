@@ -3,6 +3,11 @@ import { Inflate } from 'fflate'
 const READ_CHUNK_BYTES = 256 * 1024
 // 控制每轮同步解压的工作量；输出交给调用方保存后才继续读取。
 const INFLATE_CHUNK_BYTES = 8 * 1024
+/** 防止恶意压缩包（ZIP 炸弹）撑爆内存：单条目与累计解压字节上限 */
+const MAX_JSON_ENTRY_BYTES = 32 * 1024 * 1024
+const MAX_ENTRY_BYTES = 64 * 1024 * 1024
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+const MAX_DIRECTORY_BYTES = 32 * 1024 * 1024
 
 /** ZIP 结构损坏或使用了不支持的特性 */
 export class ArchiveError extends Error {
@@ -112,19 +117,22 @@ const readDirectory = async (file: File): Promise<{ entries: Entry[]; offset: nu
     tailView.getUint16(end + 8, true) !== count ||
     count === 0xffff ||
     size === 0xffffffff ||
+    size > MAX_DIRECTORY_BYTES ||
     offset === 0xffffffff ||
     offset + size !== tailStart + end
   ) {
     invalid()
   }
+  const dirBytes = await readBytes(file, offset, size)
   const entries: Entry[] = []
   const paths = new Set<string>()
+  let totalUncompressed = 0
   let cursor = 0
   for (let index = 0; index < count; index++) {
     if (cursor + 46 > size) {
       invalid()
     }
-    const view = viewOf(await readBytes(file, offset + cursor, 46))
+    const view = viewOf(dirBytes.subarray(cursor, cursor + 46))
     if (view.getUint32(0, true) !== 0x02014b50) {
       invalid()
     }
@@ -142,6 +150,7 @@ const readDirectory = async (file: File): Promise<{ entries: Entry[]; offset: nu
       (method !== 0 && method !== 8) ||
       compressedSize === 0xffffffff ||
       entrySize === 0xffffffff ||
+      entrySize > MAX_ENTRY_BYTES ||
       (method === 0 && compressedSize !== entrySize) ||
       entryOffset >= offset ||
       view.getUint16(34, true) !== 0 ||
@@ -150,15 +159,22 @@ const readDirectory = async (file: File): Promise<{ entries: Entry[]; offset: nu
     ) {
       invalid()
     }
-    const name = await readBytes(file, offset + cursor + 46, nameLength)
+    const name = dirBytes.subarray(cursor + 46, cursor + 46 + nameLength)
     const path = decodePath(name, flags)
+    if (path.endsWith('.json') && entrySize > MAX_JSON_ENTRY_BYTES) {
+      invalid()
+    }
+    totalUncompressed += entrySize
+    if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      invalid()
+    }
     // 目录和同名文件也不能互相覆盖。
     const identity = path.endsWith('/') ? path.slice(0, -1) : path
     if (paths.has(identity) || (path.endsWith('/') && entrySize !== 0)) {
       invalid()
     }
     paths.add(identity)
-    checkExtra(await readBytes(file, offset + cursor + 46 + nameLength, extraLength))
+    checkExtra(dirBytes.subarray(cursor + 46 + nameLength, cursor + 46 + nameLength + extraLength))
     entries.push({
       path,
       name,
@@ -300,9 +316,9 @@ export async function* readArchive(file: File): AsyncGenerator<ArchiveEntry> {
 
 /** 读出整个条目：会话 JSON 需要完整解析，图片需要识别类型后整张保存。 */
 export const readEntry = async (entry: ArchiveEntry): Promise<Blob> => {
-  const parts: Blob[] = []
+  const parts: Uint8Array<ArrayBuffer>[] = []
   for await (const chunk of entry.stream) {
-    parts.push(new Blob([chunk as Uint8Array<ArrayBuffer>]))
+    parts.push(chunk as Uint8Array<ArrayBuffer>)
   }
   return new Blob(parts)
 }

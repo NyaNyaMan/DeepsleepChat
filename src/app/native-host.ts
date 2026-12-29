@@ -1,16 +1,17 @@
-import { closeSettings, useSettingsDialog } from '../components/settings/settingsDialogState.js'
-import { closeSearchPanel, useSearchPanel } from '../components/search/searchPanelState.js'
-import { closeMobileSider, useMobileSider } from '../components/sider/mobileSiderState.js'
+import { dismissTopLayer } from '../components/base/backStack.js'
+import { translate } from '../i18n/index.js'
+import { saveRemoteFileNative } from '../services/nativeHttp.js'
 import { checkForUpdate } from '../services/updater.js'
+import { sanitizeExternalUrl } from '../utils/url.js'
 
 /**
  * 安卓容器适配层。
  *
  * 网页在浏览器里运行时这里什么都不做，所有改动对原有网页行为没有影响；
  * 打包进 App（WebView）时补上浏览器与 WebView 之间缺失的几处等价能力：
- * - 下载：导出聊天记录用的 <a download> 在 WebView 里不会触发下载，改为交给原生写入文件
- * - window.open：引用链接、附件预览改为用系统浏览器打开
- * - 返回键：优先收起抽屉、关闭弹层，再退出应用
+ * - 下载：导出聊天记录 / 保存远程生图交给原生写入「下载」目录
+ * - window.open：引用链接、附件预览经协议白名单校验后交给系统浏览器
+ * - 返回键：统一经全局 LIFO 浮层栈关闭最上层弹窗/面板/抽屉
  * - 状态栏：跟随页面深浅色变化
  * - 麦克风：先由原生申请系统权限，再让网页采集，避免权限弹窗打断采集请求
  */
@@ -20,6 +21,7 @@ type AndroidHost = {
   appendSave: (chunk: string) => boolean
   finishSave: () => string | null
   cancelSave: () => void
+  saveRemoteFileAsync?: (id: string, url: string, name: string, headersJson: string) => void
   openExternal: (url: string) => void
   ensureMicPermission: () => void
   setChromeColor: (color: string, dark: boolean) => void
@@ -60,7 +62,7 @@ const saveBlob = async (name: string, blob: Blob): Promise<string | null> => {
   }
 }
 
-/** 拦截带 download 属性的链接（导出聊天记录），包括未插入 DOM 的临时链接 */
+/** 拦截带 download 属性的链接（导出聊天记录与保存图片），包括未插入 DOM 的临时链接 */
 const interceptDownloads = () => {
   const nativeClick = HTMLAnchorElement.prototype.click
   HTMLAnchorElement.prototype.click = function click(this: HTMLAnchorElement) {
@@ -70,16 +72,22 @@ const interceptDownloads = () => {
       nativeClick.call(this)
       return
     }
+    const fileName = download || 'download'
     void (async () => {
       try {
+        // 远程 HTTP/HTTPS 图片直接由原生下载落盘，绕开 CORS 且不经 JS 堆
+        if (/^https?:/i.test(href) && host?.saveRemoteFileAsync) {
+          await saveRemoteFileNative(href, fileName)
+          return
+        }
         const response = await fetch(href)
         const blob = await response.blob()
-        const saved = await saveBlob(download || 'download', blob)
+        const saved = await saveBlob(fileName, blob)
         if (!saved) {
-          host?.toast('保存失败，请重试')
+          host?.toast(translate('imageFailed'))
         }
       } catch {
-        host?.toast('保存失败，请重试')
+        host?.toast(translate('imageFailed'))
       }
     })()
   }
@@ -100,10 +108,12 @@ const saveLocalBlob = async (href: string) => {
     const blob = await (await fetch(href)).blob()
     const extension = MIME_EXTENSION[blob.type] ?? 'bin'
     const name = `attachment-${Date.now()}.${extension}`
-    // 保存结果由原生侧统一 toast 提示
-    await saveBlob(name, blob)
+    const saved = await saveBlob(name, blob)
+    if (!saved) {
+      host?.toast(translate('imageFailed'))
+    }
   } catch {
-    host?.toast('保存失败，请重试')
+    host?.toast(translate('imageFailed'))
   }
 }
 
@@ -116,7 +126,10 @@ const interceptWindowOpen = () => {
     if (href.startsWith('blob:')) {
       void saveLocalBlob(href)
     } else {
-      host?.openExternal(href)
+      const safeUrl = sanitizeExternalUrl(href, { allowMailto: true })
+      if (safeUrl) {
+        host?.openExternal(safeUrl)
+      }
     }
     return null
   }) as typeof window.open
@@ -142,8 +155,8 @@ const requestMicPermission = (): Promise<boolean> => {
     }
     window.__hostMicResult = finish
     host?.ensureMicPermission()
-    // 原生端异常时不要一直卡住，交给采集本身去报错
-    setTimeout(() => finish(true), 20000)
+    // 原生端异常超时时返回未授予，避免卡死或误认为已授权
+    setTimeout(() => finish(false), 30_000)
   })
   return micPermission
 }
@@ -180,24 +193,10 @@ const patchGetUserMedia = () => {
   }
 }
 
-/** 返回键：先关闭最上层界面，返回 false 表示交给系统退出应用 */
+/** 返回键：按 LIFO 顺序关闭最上层浮层（弹窗/生图面板/抽屉/搜索面板），栈空再交给系统 */
 const installBackHandler = () => {
   Object.defineProperty(window, '__hostBack', {
-    value: () => {
-      if (useMobileSider.getState().open) {
-        closeMobileSider()
-        return true
-      }
-      if (useSettingsDialog.getState().open) {
-        closeSettings()
-        return true
-      }
-      if (useSearchPanel.getState().entry !== null) {
-        closeSearchPanel()
-        return true
-      }
-      return false
-    },
+    value: () => dismissTopLayer(),
     configurable: true,
   })
 }

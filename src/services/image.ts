@@ -1,9 +1,17 @@
+import { isSafeImageUrl } from '../utils/url.js'
 import { ApiError } from './api/client.js'
-import { httpMultipart, httpText, readErrorMessage, splitDataUrl } from './nativeHttp.js'
+import {
+  base64ToBlob,
+  httpBinary,
+  httpMultipart,
+  httpText,
+  readErrorMessage,
+  splitDataUrl,
+} from './nativeHttp.js'
 import { useSettings, type ImageRefMode } from './settings.js'
 
 /**
- * 生图接口（OpenAI 兼容的 /images/generations）。
+ * 生图接口（OpenAI 兼容的 /images/generations 与 /images/edits）。
  * 与对话接口完全独立配置：可以指向另一家服务、另一个模型、另一个 Key。
  * 请求走 nativeHttp：容器内由原生代发，避开 CORS。
  */
@@ -31,6 +39,28 @@ export type ImageParams = {
 
 export type ImageRef = { label: string; src: string }
 
+/** 根据 base64 前几个字节探测真实图片 MIME，不再硬编码 image/png */
+const detectMimeFromBase64 = (b64: string): string => {
+  try {
+    const sample = atob(b64.slice(0, 24))
+    const b0 = sample.charCodeAt(0)
+    const b1 = sample.charCodeAt(1)
+    const b2 = sample.charCodeAt(2)
+    if (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) {
+      return 'image/jpeg'
+    }
+    if (sample.startsWith('RIFF') && sample.slice(8, 12) === 'WEBP') {
+      return 'image/webp'
+    }
+    if (sample.startsWith('GIF87a') || sample.startsWith('GIF89a')) {
+      return 'image/gif'
+    }
+  } catch {
+    // 解析失败回退 PNG
+  }
+  return 'image/png'
+}
+
 /** 从 data URL 或图片地址推断扩展名，统一用无点形式（png/jpg/webp…） */
 export const imageExtensionFromUrl = (url: string): string => {
   const data = splitDataUrl(url)
@@ -46,17 +76,12 @@ export const imageExtensionFromUrl = (url: string): string => {
 export const generatedImageName = (url: string, stamp: string, index: number): string =>
   `generated-${stamp}-${index}.${imageExtensionFromUrl(url)}`
 
-/** 把生成结果转成 Blob，供 Files API 作为图片输入上传；远程地址取不到时返回 null */
-export const imageUrlToBlob = async (url: string): Promise<Blob | null> => {
+/** 把生成结果转成 Blob，供 Files API 作为图片输入上传；远程地址经 nativeHttp 避开 CORS */
+export const imageUrlToBlob = async (url: string, signal?: AbortSignal): Promise<Blob | null> => {
   const data = splitDataUrl(url)
   if (data) {
     try {
-      const binary = atob(data.base64)
-      const bytes = new Uint8Array(binary.length)
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i)
-      }
-      return new Blob([bytes], { type: data.mime })
+      return base64ToBlob(data.base64, data.mime)
     } catch {
       return null
     }
@@ -65,8 +90,7 @@ export const imageUrlToBlob = async (url: string): Promise<Blob | null> => {
     return null
   }
   try {
-    const response = await fetch(url)
-    return response.ok ? await response.blob() : null
+    return await httpBinary(url, { signal })
   } catch {
     return null
   }
@@ -118,7 +142,10 @@ const RATIOS: Record<Exclude<ImageAspect, 'custom'>, [number, number]> = {
 /** 长边像素：1K 约等于 1024，服务商大多要求 8 的倍数 */
 const LONG_SIDE: Record<ImageResolution, number> = { '1K': 1024, '2K': 1536, '4K': 2048 }
 
-const round8 = (value: number) => Math.max(256, Math.round(value / 8) * 8)
+const round8 = (value: number) => {
+  const safe = Number.isFinite(value) ? value : 1024
+  return Math.min(4096, Math.max(256, Math.round(safe / 8) * 8))
+}
 
 /** gpt-image 系列只接受这三档尺寸，其他尺寸会被上游直接拒绝 */
 const snapGptImageSize = (width: number, height: number) => {
@@ -144,7 +171,6 @@ export const resolveImageSize = (
     height = round8(h >= w ? long : (long * h) / w)
   }
   if (useSettings.getState().imageModel.toLowerCase().includes('gpt-image')) {
-    // 比例仍按用户选择判断横竖，像素强制落到 gpt-image 支持的档位
     const snapped = snapGptImageSize(width, height)
     width = snapped.width
     height = snapped.height
@@ -153,7 +179,8 @@ export const resolveImageSize = (
     width,
     height,
     size: `${width}x${height}`,
-    label: params.aspect === 'custom' ? `${width}×${height}` : `${params.aspect} · ${width}×${height}`,
+    label:
+      params.aspect === 'custom' ? `${width}×${height}` : `${params.aspect} · ${width}×${height}`,
   }
 }
 
@@ -177,11 +204,22 @@ export const imageKey = (): string => {
 
 /**
  * 把参考图编号写进提示词。模型只看得到文字，靠编号把「P1/P2」与图片顺序绑定；
- * 同时明确要求以参考图为准，避免模型把参考图当成可有可无的附加信息。
+ * 同时按当前界面语言输出，避免英文界面下硬插中文。
  */
 export const composePrompt = ({ prompt, params, refs }: ImageRequest): string => {
   if (refs.length === 0) {
     return prompt
+  }
+  const english = useSettings.getState().locale === 'en-US'
+  if (english) {
+    const labels = refs.map((ref) => ref.label).join(', ')
+    const mapping = refs.map((ref, index) => `${ref.label}=image #${index + 1}`).join(', ')
+    const weight = params.refWeight >= 0.8 ? 'high' : params.refWeight >= 0.5 ? 'medium' : 'low'
+    return [
+      `[Reference Images] ${refs.length} total in upload order: ${labels} (${mapping}).`,
+      `Follow the subject, composition, and style of these reference images; any label in the prompt refers to the corresponding reference image. Reference weight: ${weight} (${params.refWeight.toFixed(1)}).`,
+      prompt,
+    ].join('\n')
   }
   const labels = refs.map((ref) => ref.label).join('、')
   const mapping = refs.map((ref, index) => `${ref.label}=第${index + 1}张参考图`).join('，')
@@ -209,6 +247,12 @@ const parseExtra = (extra: string): Record<string, unknown> => {
   }
   throw new ApiError('http', { key: 'imageExtraInvalid' })
 }
+
+/** 合并全局「生图额外参数」与本次面板填写的额外参数（后者优先级更高） */
+const resolveExtraParams = (panelExtra: string): Record<string, unknown> => ({
+  ...parseExtra(useSettings.getState().imageExtra),
+  ...parseExtra(panelExtra),
+})
 
 /**
  * 参考图实际怎么发。auto 时按模型名推断：
@@ -267,10 +311,14 @@ const parseResponse = (text: string, label: string): ImageResult => {
   }
   const items = payload.data ?? []
   const urls = items.flatMap((item) => {
-    if (item.url) {
+    if (item.url && isSafeImageUrl(item.url)) {
       return [item.url]
     }
-    return item.b64_json ? [`data:image/png;base64,${item.b64_json}`] : []
+    if (item.b64_json) {
+      const mime = detectMimeFromBase64(item.b64_json)
+      return [`data:${mime};base64,${item.b64_json}`]
+    }
+    return []
   })
   if (urls.length === 0) {
     throw new ApiError('protocol', payload.error?.message ?? { key: 'imageFailed' })
@@ -303,7 +351,7 @@ const networkError = (error: unknown, signal?: AbortSignal): never => {
   throw new ApiError('network', { key: 'imageNetworkFailed' })
 }
 
-/** 远程地址的参考图要变成字节才能 multipart 上传 */
+/** 远程地址的参考图要变成字节才能 multipart 或裸 base64 上传；走 nativeHttp 避开 CORS */
 const ensureDataUrl = async (
   src: string,
   signal?: AbortSignal
@@ -312,15 +360,14 @@ const ensureDataUrl = async (
   if (parsed) {
     return parsed
   }
-  if (!src.startsWith('http')) {
+  if (!/^https?:/i.test(src)) {
     throw new ApiError('http', { key: 'imageRefUnreadable' })
   }
   try {
-    const response = await fetch(src, { signal })
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`)
+    const blob = await httpBinary(src, { signal })
+    if (!blob) {
+      throw new Error('download failed')
     }
-    const blob = await response.blob()
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader()
       reader.onload = () => resolve(String(reader.result ?? ''))
@@ -333,6 +380,9 @@ const ensureDataUrl = async (
     }
     return converted
   } catch (error) {
+    if (signal?.aborted) {
+      throw error
+    }
     // eslint-disable-next-line no-console
     console.error('[image] download reference failed:', error)
     throw new ApiError('network', { key: 'imageRefUnreadable' })
@@ -356,7 +406,7 @@ const requestEdits = async (
     n: String(Math.min(4, Math.max(1, params.count))),
     size,
   }
-  for (const [key, value] of Object.entries(parseExtra(params.extra))) {
+  for (const [key, value] of Object.entries(resolveExtraParams(params.extra))) {
     if (value !== null && typeof value !== 'object') {
       fields[key] = String(value)
     }
@@ -389,8 +439,6 @@ const requestEdits = async (
 }
 
 /** 调用生图模型；失败时抛 ApiError，交给界面展示 */
-
-/** 调用生图模型；失败时抛 ApiError，交给界面展示 */
 export const generateImage = async (
   request: ImageRequest,
   signal?: AbortSignal
@@ -409,8 +457,7 @@ export const generateImage = async (
     return requestEdits(request, plan, size, label, signal)
   }
 
-  // gpt-image 在 auto 下会得到 edits 计划；但纯文字生图没有图片，必须改走 generations，
-  // 否则会把 JSON POST 到只接受 multipart 的 /images/edits（上游返回通用 request-id 错误）。
+  // gpt-image 在 auto 下会得到 edits 计划；但纯文字生图没有图片，必须改走 generations
   const url =
     request.refs.length === 0 && plan.mode === 'edits'
       ? `${imageEndpoint()}${resolvePath('image')}`
@@ -423,8 +470,8 @@ export const generateImage = async (
           if (plan.mode !== 'image-raw') {
             return ref.src
           }
-          const parsed = splitDataUrl(ref.src)
-          return parsed ? parsed.base64 : ref.src
+          const parsed = await ensureDataUrl(ref.src, signal)
+          return parsed.base64
         })
       )
     : []
@@ -447,7 +494,7 @@ export const generateImage = async (
           ...(gptImage ? {} : { image_weight: params.refWeight }),
         }
       : {}),
-    ...parseExtra(params.extra),
+    ...resolveExtraParams(params.extra),
   }
 
   const response = await (async () => {
@@ -467,9 +514,7 @@ export const generateImage = async (
   })()
 
   if (!response.ok) {
-    throw errorFrom(response.text, response.status, true)
+    throw errorFrom(response.text, response.status, withRefs)
   }
   return parseResponse(response.text, label)
 }
-
-/** 调用生图模型；失败时抛 ApiError，交给界面展示 */

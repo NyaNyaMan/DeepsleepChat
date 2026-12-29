@@ -1,11 +1,19 @@
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
+import { resolveEndpoint } from '../api/providers.js'
 import type { ChatModel, CreateMessageRequest, FileBlockParam } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
-import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from '../attachments.js'
+import {
+  cancelUpload,
+  clearUploadTasks,
+  describeUploadError,
+  uploadAttachment,
+  useUploads,
+} from '../attachments.js'
 import { useSettings } from '../settings.js'
 import { generatedImageName, imageUrlToBlob } from '../image.js'
+import { clearAllRefs, clearSessionRefs } from '../imageRefs.js'
 import { learnFromTurn } from '../memory.js'
 import { buildSystemPrompt } from '../personalization.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
@@ -111,9 +119,14 @@ const sameSummary = (a: SessionSummary, b: SessionSummary) =>
 
 const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
+/** 进行中的生图任务计数：防止任务执行期间会话被 LRU 缓存淘汰导致丢图 */
+const pendingImageTasks = new Map<string, number>()
+/** 按会话串行化 IndexedDB 写入并追踪版本号，避免乱序写回或旧报错覆盖新状态 */
+const persistQueues = new Map<string, Promise<void>>()
+const saveRevisions = new Map<string, number>()
 /** 保存失败时保留原件，重试成功后才释放。 */
 const pendingFiles = new Map<string, db.StoredFile[]>()
-/** 生成图片上传到 Files API 后的 file_id，按「消息 id:图片序号」缓存，避免每轮重复上传 */
+/** 生成图片上传到 Files API 后的 file_id，按「配置+Key摘要:消息 id:图片序号」缓存 */
 const generatedImageFiles = new Map<string, string>()
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
@@ -136,6 +149,7 @@ const trimSessionCache = () => {
       (id) =>
         id !== state.activeId &&
         !Object.hasOwn(state.streaming, id) &&
+        !pendingImageTasks.has(id) &&
         !unsavedSessions.has(id) &&
         !deletingSessions.has(id)
     )
@@ -187,23 +201,42 @@ const updateReply = (sessionId: string, reply: AssistantMessage) =>
 
 const persist = (sessionId: string) => {
   const session = getSession(sessionId)
-  if (session) {
-    unsavedSessions.add(sessionId)
-    if (deletingSessions.has(sessionId)) {
-      return
-    }
-    const epoch = historyEpoch
-    const files = pendingFiles.get(sessionId)
-    void db
-      .saveSession(session, files)
-      .then(() => {
+  if (!session) {
+    return
+  }
+  unsavedSessions.add(sessionId)
+  if (deletingSessions.has(sessionId)) {
+    return
+  }
+  const epoch = historyEpoch
+  const revision = (saveRevisions.get(sessionId) ?? 0) + 1
+  saveRevisions.set(sessionId, revision)
+
+  const prev = persistQueues.get(sessionId) ?? Promise.resolve()
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      if (epoch !== historyEpoch || deletingSessions.has(sessionId)) {
+        return
+      }
+      // 只落盘最新快照，跳过已被更新状态取代的中间写入
+      if (saveRevisions.get(sessionId) !== revision) {
+        return
+      }
+      const latest = getSession(sessionId)
+      if (!latest) {
+        return
+      }
+      const files = pendingFiles.get(sessionId)
+      try {
+        await db.saveSession(latest, files)
         if (epoch !== historyEpoch || !getSession(sessionId)) {
           return
         }
         if (pendingFiles.get(sessionId) === files) {
           pendingFiles.delete(sessionId)
         }
-        if (getSession(sessionId) === session) {
+        if (saveRevisions.get(sessionId) === revision && getSession(sessionId) === latest) {
           unsavedSessions.delete(sessionId)
           set((state) => ({
             sessionSaveErrors: Object.fromEntries(
@@ -212,16 +245,25 @@ const persist = (sessionId: string) => {
           }))
           trimSessionCache()
         }
-      })
-      .catch((error: unknown) => {
+      } catch (error: unknown) {
         db.reportStorageError('save session')(error)
-        if (epoch === historyEpoch && getSession(sessionId)) {
+        if (
+          epoch === historyEpoch &&
+          saveRevisions.get(sessionId) === revision &&
+          getSession(sessionId)
+        ) {
           set((state) => ({
             sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
           }))
         }
-      })
-  }
+      }
+    })
+    .finally(() => {
+      if (persistQueues.get(sessionId) === next) {
+        persistQueues.delete(sessionId)
+      }
+    })
+  persistQueues.set(sessionId, next)
 }
 
 export const retrySaveSessions = () => {
@@ -275,22 +317,41 @@ const createReply = (): AssistantMessage => {
   }
 }
 
-/** 仍在生成中的回复（页面关闭或导出时未结束）按「已停止」处理 */
-const settleInterrupted = (session: Session): Session => {
-  if (
-    !session.messages.some(
-      (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
-    )
-  ) {
+/** 仍在生成中的回复或未完成的生图任务（页面关闭或重启时未结束）统一收尾，避免永久转圈 */
+export const settleInterrupted = (session: Session): Session => {
+  const hasPendingReply = session.messages.some(
+    (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
+  )
+  const hasPendingImage = session.messages.some(
+    (m) =>
+      m.role === 'assistant' &&
+      m.blocks.some((block) => block.type === 'image' && block.status === 'pending')
+  )
+  if (!hasPendingReply && !hasPendingImage) {
     return session
   }
   return {
     ...session,
-    messages: session.messages.map((m) =>
-      m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
-        ? settleReply(m, 'stopped', session.updatedAt)
-        : m
-    ),
+    messages: session.messages.map((m) => {
+      if (m.role !== 'assistant') {
+        return m
+      }
+      let next = m
+      if (next.status === 'pending' || next.status === 'streaming') {
+        next = settleReply(next, 'stopped', session.updatedAt)
+      }
+      if (next.blocks.some((block) => block.type === 'image' && block.status === 'pending')) {
+        next = {
+          ...next,
+          blocks: next.blocks.map((block) =>
+            block.type === 'image' && block.status === 'pending'
+              ? { ...block, status: 'error' as const, error: 'interrupted' }
+              : block
+          ),
+        }
+      }
+      return next
+    }),
   }
 }
 
@@ -421,8 +482,14 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     }
     sessionAccess.clear()
     unsavedSessions.clear()
+    pendingImageTasks.clear()
+    persistQueues.clear()
+    saveRevisions.clear()
     pendingFiles.clear()
+    generatedImageFiles.clear()
     clearAllDrafts()
+    clearAllRefs()
+    clearUploadTasks()
     set({
       ready: true,
       initError: false,
@@ -513,8 +580,28 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     sessionLoads.delete(id)
     sessionAccess.delete(id)
     unsavedSessions.delete(id)
+    pendingImageTasks.delete(id)
+    persistQueues.delete(id)
+    saveRevisions.delete(id)
     pendingFiles.delete(id)
+    const deleted = getSession(id)
+    if (deleted) {
+      const msgIds = new Set(deleted.messages.map((m) => m.id))
+      for (const key of generatedImageFiles.keys()) {
+        const parts = key.split(':')
+        if (parts.length >= 3 && msgIds.has(parts[parts.length - 2])) {
+          generatedImageFiles.delete(key)
+        }
+      }
+      const fileIds = deleted.messages.flatMap((m) =>
+        m.role === 'user' ? m.files.map((file) => file.id) : []
+      )
+      if (fileIds.length > 0) {
+        clearUploadTasks(fileIds)
+      }
+    }
     clearDraft(id)
+    clearSessionRefs(id)
     set((state) => ({
       sessions: state.sessions.filter((session) => session.id !== id),
       sessionCache: Object.fromEntries(
@@ -588,11 +675,20 @@ export type ImageTaskInput = {
   paramHint: string
 }
 
+export type FinishedImageItem = {
+  url: string
+  blobId?: string
+  ext: string
+}
+
 export const appendImageTask = (
   targetSessionId: string | null,
   task: ImageTaskInput
 ): { sessionId: string; messageId: string } | null => {
   if (get().importingHistory || !get().ready) {
+    return null
+  }
+  if (targetSessionId !== null && getStreamController(targetSessionId)) {
     return null
   }
   const sessionId = ensureSession(targetSessionId, task.prompt.trim().slice(0, 24))
@@ -625,6 +721,7 @@ export const appendImageTask = (
       },
     ],
   }
+  pendingImageTasks.set(sessionId, (pendingImageTasks.get(sessionId) ?? 0) + 1)
   const history = getVisibleMessages(current)
   updateSession(sessionId, (session) => ({
     ...appendBranch(session, history.at(-1)?.id ?? null, [message]),
@@ -635,47 +732,86 @@ export const appendImageTask = (
   return { sessionId, messageId: message.id }
 }
 
-/** 出图结束：成功时按返回张数展开为多条图片块，失败时把错误写回同一块 */
-export const finishImageTask = (
-  sessionId: string,
+const patchImageTaskSession = (
+  session: Session,
   messageId: string,
-  result: { urls: string[]; size: string } | { error: string }
-): void => {
-  updateSession(sessionId, (session) => ({
-    ...session,
-    updatedAt: Date.now(),
-    messages: session.messages.map((message) => {
-      if (message.id !== messageId || message.role !== 'assistant') {
-        return message
-      }
-      const template = message.blocks.find(
-        (block): block is Extract<ReplyBlock, { type: 'image' }> => block.type === 'image'
-      )
-      if (!template) {
-        return message
-      }
-      if ('error' in result) {
-        return {
-          ...message,
-          blocks: [{ ...template, status: 'error', error: result.error }],
-        }
-      }
-      const now = new Date()
-      const pad = (value: number) => String(value).padStart(2, '0')
-      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  result: { items: FinishedImageItem[]; size: string } | { error: string }
+): Session => ({
+  ...session,
+  updatedAt: Date.now(),
+  messages: session.messages.map((message) => {
+    if (message.id !== messageId || message.role !== 'assistant') {
+      return message
+    }
+    const template = message.blocks.find(
+      (block): block is Extract<ReplyBlock, { type: 'image' }> => block.type === 'image'
+    )
+    if (!template) {
+      return message
+    }
+    if ('error' in result) {
       return {
         ...message,
-        blocks: result.urls.map((url, index) => ({
-          ...template,
-          url,
-          status: 'done' as const,
-          size: result.size,
-          fileName: generatedImageName(url, stamp, index + 1),
-        })),
+        blocks: [{ ...template, status: 'error', error: result.error }],
       }
-    }),
-  }))
-  persist(sessionId)
+    }
+    const now = new Date()
+    const pad = (value: number) => String(value).padStart(2, '0')
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+    return {
+      ...message,
+      blocks: result.items.map((item, index) => ({
+        ...template,
+        url: item.url,
+        blobId: item.blobId,
+        status: 'done' as const,
+        size: result.size,
+        fileName: item.url
+          ? generatedImageName(item.url, stamp, index + 1)
+          : `generated-${stamp}-${index + 1}.${item.ext || 'png'}`,
+      })),
+    }
+  }),
+})
+
+/** 出图结束：成功时按返回张数展开为多条图片块，失败时把错误写回同一块；即使会话被淘汰也回写落库 */
+export const finishImageTask = async (
+  sessionId: string,
+  messageId: string,
+  result: { items: FinishedImageItem[]; size: string } | { error: string }
+): Promise<void> => {
+  const remaining = (pendingImageTasks.get(sessionId) ?? 1) - 1
+  if (remaining <= 0) {
+    pendingImageTasks.delete(sessionId)
+  } else {
+    pendingImageTasks.set(sessionId, remaining)
+  }
+
+  if (getSession(sessionId)) {
+    updateSession(sessionId, (session) => patchImageTaskSession(session, messageId, result))
+    persist(sessionId)
+    return
+  }
+  if (deletingSessions.has(sessionId) || get().importingHistory) {
+    return
+  }
+  try {
+    const stored = await db.loadSession(sessionId)
+    if (!stored) {
+      return
+    }
+    const updated = patchImageTaskSession(stored, messageId, result)
+    await db.saveSession(updated)
+    set((state) => ({
+      sessions: sortSessions(
+        state.sessions.map((summary) =>
+          summary.id === sessionId ? toSessionSummary(updated) : summary
+        )
+      ),
+    }))
+  } catch (error) {
+    db.reportStorageError('finish image task')(error)
+  }
 }
 
 export const sendMessage = (targetSessionId: string | null) => {
@@ -909,7 +1045,11 @@ const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
  * 附件的服务端 id：已有直接用；正在上传的等待同一任务；否则读取本地原件补传。
  * 本地也没有原件（导入的文档附件只有元数据）时返回 null，该附件只展示、不进入请求。
  */
-const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<string | null> => {
+const ensureServerId = async (
+  sessionId: string,
+  apiKey: string,
+  file: FileAttachment
+): Promise<string | null> => {
   if (file.serverId) {
     return file.serverId
   }
@@ -917,7 +1057,9 @@ const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<str
   if (task?.status === 'done') {
     return task.serverId
   }
-  const blob = await db.loadFile(file.id)
+  const blob =
+    pendingFiles.get(sessionId)?.find((entry) => entry.id === file.id)?.blob ??
+    (await db.loadFile(file.id))
   if (!blob) {
     return null
   }
@@ -925,35 +1067,49 @@ const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<str
 }
 
 /**
- * 把上一轮生成的图片作为当前提问的图片输入：先上传到 Files API，再拼成 file block。
- * 只处理紧邻的上一轮助手消息，避免把很久以前的图片也带进上下文。
+ * 把上一轮生成的图片作为当前提问的图片输入：仅在支持 Files API 的服务商下上传，
+ * 并按配置+Key 隔离缓存，支持 AbortSignal 随时取消。
  */
 const prepareGeneratedImageBlocks = async (
   apiKey: string,
-  history: Message[]
+  history: Message[],
+  signal: AbortSignal
 ): Promise<FileBlockParam[]> => {
+  if (!resolveEndpoint().filesBase) {
+    return []
+  }
   const last = history.at(-1)
   if (!last || last.role !== 'assistant' || last.status !== 'done') {
     return []
   }
   const images = last.blocks
-    .filter((block): block is ImagePart => block.type === 'image' && Boolean(block.url))
+    .filter((block): block is ImagePart => block.type === 'image' && Boolean(block.url || block.blobId))
     .slice(0, 4)
+  if (images.length === 0) {
+    return []
+  }
+  const { activeProfileId } = useSettings.getState()
+  const keyScope = `${activeProfileId}:${apiKey.slice(-6)}`
   const blocks: FileBlockParam[] = []
   for (const [index, image] of images.entries()) {
-    const key = `${last.id}:${index}`
+    signal.throwIfAborted()
+    const key = `${keyScope}:${last.id}:${index}`
     let fileId = generatedImageFiles.get(key)
     if (!fileId) {
-      const blob = await imageUrlToBlob(image.url)
+      const blob = image.blobId
+        ? ((await db.loadImageBlob(image.blobId)) ?? null)
+        : await imageUrlToBlob(image.url, signal)
+      signal.throwIfAborted()
       if (!blob) {
         continue
       }
       const name =
-        image.fileName ?? generatedImageName(image.url, last.id.slice(0, 8), index + 1)
+        image.fileName ?? generatedImageName(image.url || 'image.png', last.id.slice(0, 8), index + 1)
       try {
         fileId = await uploadAttachment(apiKey, `generated-${key}`, blob, name, true)
         generatedImageFiles.set(key, fileId)
       } catch {
+        signal.throwIfAborted()
         continue
       }
     }
@@ -997,7 +1153,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   })
   const uploads = Promise.allSettled(
     request.question.files.map(async (file) => {
-      const serverId = await ensureServerId(apiKey, file)
+      const serverId = await ensureServerId(sessionId, apiKey, file)
       if (serverId) {
         serverIds.set(file.id, serverId)
       }
@@ -1025,7 +1181,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   for (const file of pending.values()) {
     signal.throwIfAborted()
     try {
-      const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
+      const serverId = await Promise.race([ensureServerId(sessionId, apiKey, file), aborted])
       if (serverId) {
         serverIds.set(file.id, serverId)
         saveServerIds(sessionId, new Map([[file.id, serverId]]))
@@ -1098,8 +1254,19 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
     })
     return changed ? { ...message, files } : message
   })
+  const invalidatedGenKeys: string[] = []
+  for (const [cacheKey, fileId] of generatedImageFiles.entries()) {
+    if (mentioned.length === 0 || targets.has(fileId)) {
+      invalidatedGenKeys.push(cacheKey)
+    }
+  }
+  for (const cacheKey of invalidatedGenKeys) {
+    generatedImageFiles.delete(cacheKey)
+    cancelUpload(`generated-${cacheKey}`)
+  }
+
   if (localIds.length === 0) {
-    return false
+    return invalidatedGenKeys.length > 0
   }
   updateSession(sessionId, (current) => ({ ...current, messages }))
   // 上传任务里可能还留着同一个失效的 serverId，清掉后 ensureServerId 才会重新上传
@@ -1138,9 +1305,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
   let reply = initial
   let frame = 0
+  let hiddenTimer: ReturnType<typeof setTimeout> | null = null
   const flush = () => {
     cancelAnimationFrame(frame)
     frame = 0
+    if (hiddenTimer !== null) {
+      clearTimeout(hiddenTimer)
+      hiddenTimer = null
+    }
     updateReply(sessionId, reply)
   }
   streamFlushes.set(sessionId, flush)
@@ -1163,7 +1335,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         // 上一轮生成的图片作为当前提问的图片输入，让模型能回答「上面这张图是什么」
         const generatedImages = await prepareGeneratedImageBlocks(
           useSettings.getState().apiKey ?? '',
-          prepared.history
+          prepared.history,
+          controller.signal
         )
         const messages = toRequestMessages(
           prepared.history,
@@ -1203,12 +1376,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           reply = applyEvent(reply, event, Date.now(), blockIndexes)
           if (document.visibilityState === 'hidden') {
-            flush()
+            // 后台页签低频合并刷新，避免逐 token 克隆整棵状态树
+            hiddenTimer ??= setTimeout(flush, 500)
           } else {
             frame ||= requestAnimationFrame(flush)
           }
         }
-        reply = settleReply(reply, 'done', Date.now())
+        reply = settleReply(reply, controller.signal.aborted ? 'stopped' : 'done', Date.now())
         break
       } catch (error) {
         if (controller.signal.aborted) {
@@ -1264,6 +1438,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       void learnFromTurn(request.question.content, getReplyText(reply))
     }
     cancelAnimationFrame(frame)
+    if (hiddenTimer !== null) {
+      clearTimeout(hiddenTimer)
+      hiddenTimer = null
+    }
     updateReply(sessionId, reply)
     set((state) => ({
       streaming: Object.fromEntries(

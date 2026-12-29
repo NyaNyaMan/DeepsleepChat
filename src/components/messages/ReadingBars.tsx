@@ -104,10 +104,9 @@ function usePrefersReducedMotion() {
   const [reduced, setReduced] = useState(() => window.matchMedia(REDUCED_MOTION_QUERY).matches)
   useEffect(() => {
     const queryList = window.matchMedia(REDUCED_MOTION_QUERY)
-    const listener = ({ matches }: { matches: boolean }) => setReduced(matches)
-    // addListener 支持 iOS 12 的 MediaQueryList。
-    queryList.addListener(listener)
-    return () => queryList.removeListener(listener)
+    const listener = (event: MediaQueryListEvent) => setReduced(event.matches)
+    queryList.addEventListener('change', listener)
+    return () => queryList.removeEventListener('change', listener)
   }, [])
   return reduced
 }

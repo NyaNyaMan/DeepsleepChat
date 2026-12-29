@@ -218,21 +218,24 @@ const normalizeMemories = (value: unknown): MemoryItem[] | null => {
   })
 }
 
+const clampFinite = (value: unknown, min: number, max: number): number | undefined => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return undefined
+  }
+  return Math.min(max, Math.max(min, value))
+}
+
 const normalizeChatParams = (value: unknown): ChatParams | null => {
   if (!value || typeof value !== 'object') {
     return null
   }
   const source = value as Record<string, unknown>
-  const pick = (key: string) =>
-    typeof source[key] === 'number' && Number.isFinite(source[key] as number)
-      ? (source[key] as number)
-      : undefined
-  const params: ChatParams = {
-    temperature: pick('temperature'),
-    topP: pick('topP'),
-    maxTokens: pick('maxTokens'),
+  const maxTokens = clampFinite(source.maxTokens, 1, 1_000_000)
+  return {
+    temperature: clampFinite(source.temperature, 0, 2),
+    topP: clampFinite(source.topP, 0, 1),
+    maxTokens: maxTokens === undefined ? undefined : Math.round(maxTokens),
   }
-  return params
 }
 
 const REF_MODES: ImageRefMode[] = [
@@ -315,21 +318,41 @@ const initialProfiles = (flat: ReturnType<typeof readFlat>): EndpointProfile[] =
   return [{ id: 'default', name: '默认配置', ...flat }]
 }
 
-/** 修改接口相关设置时同步写回当前档案，切换回来仍是这套配置 */
-const syncActiveProfile = (patch: Partial<EndpointProfile>) => {
-  const { profiles, activeProfileId } = useSettings.getState()
-  const next = profiles.map((profile) =>
-    profile.id === activeProfileId ? { ...profile, ...patch } : profile
-  )
-  write(KEYS.profiles, JSON.stringify(next))
-  useSettings.setState({ profiles: next })
+/** 修改接口相关设置时同步合并进当前档案，单次 setState 完成更新 */
+const applyActiveProfilePatch = (patch: Partial<EndpointProfile>) => {
+  useSettings.setState((state) => {
+    const profiles = state.profiles.map((profile) =>
+      profile.id === state.activeProfileId ? { ...profile, ...patch } : profile
+    )
+    write(KEYS.profiles, JSON.stringify(profiles))
+    return { ...patch, profiles }
+  })
 }
 
 export const useSettings = create<Settings>(() => {
   const flat = readFlat()
-  const profiles = initialProfiles(flat)
+  const savedProfiles = readJson(KEYS.profiles, [], normalizeProfiles)
+  const profiles = savedProfiles.length > 0 ? savedProfiles : initialProfiles(flat)
   const savedActive = read(KEYS.activeProfileId)
   const active = profiles.find((profile) => profile.id === savedActive) ?? profiles[0]
+  // 若已有保存的档案，优先以当前激活档案为准，避免扁平键与档案发生漂移
+  const activeEndpoint =
+    savedProfiles.length > 0
+      ? {
+          apiKey: active.apiKey,
+          apiPreset: active.apiPreset,
+          apiBaseUrl: active.apiBaseUrl,
+          apiModel: active.apiModel,
+          apiProtocol: active.apiProtocol,
+          imageBaseUrl: active.imageBaseUrl,
+          imageModel: active.imageModel,
+          imageApiKey: active.imageApiKey,
+          imageExtra: active.imageExtra,
+          imageRefMode: active.imageRefMode,
+          imagePath: active.imagePath,
+          chatParams: active.chatParams,
+        }
+      : flat
   return {
     locale: initialLocale(),
     location: initialLocation(),
@@ -341,7 +364,7 @@ export const useSettings = create<Settings>(() => {
     customInstructions: read(KEYS.customInstructions) ?? '',
     memoryEnabled: read(KEYS.memoryEnabled) !== 'false',
     memories: readJson(KEYS.memories, [], normalizeMemories),
-    ...flat,
+    ...activeEndpoint,
     profiles,
     activeProfileId: active.id,
   }
@@ -370,8 +393,7 @@ export const setTtsVoice = (ttsVoice: TtsVoice) => {
 
 export const setApiKey = (apiKey: string | null) => {
   write(KEYS.apiKey, apiKey)
-  useSettings.setState({ apiKey })
-  syncActiveProfile({ apiKey })
+  applyActiveProfilePatch({ apiKey })
 }
 
 export const setThinking = (thinking: boolean) => {
@@ -423,8 +445,7 @@ export const setApiConfig = (patch: {
   if (patch.apiProtocol !== undefined) {
     write(KEYS.apiProtocol, patch.apiProtocol)
   }
-  useSettings.setState(patch)
-  syncActiveProfile(patch)
+  applyActiveProfilePatch(patch)
 }
 
 export const setImageConfig = (patch: {
@@ -449,21 +470,18 @@ export const setImageConfig = (patch: {
   if (patch.imageApiKey !== undefined) {
     write(KEYS.imageApiKey, patch.imageApiKey)
   }
-  useSettings.setState(patch)
-  syncActiveProfile(patch)
+  applyActiveProfilePatch(patch)
 }
 
 export const setImageExtra = (imageExtra: string) => {
   write(KEYS.imageExtra, imageExtra)
-  useSettings.setState({ imageExtra })
-  syncActiveProfile({ imageExtra })
+  applyActiveProfilePatch({ imageExtra })
 }
 
 export const setChatParams = (patch: Partial<ChatParams>) => {
-  const chatParams = { ...useSettings.getState().chatParams, ...patch }
-  write(KEYS.chatParams, JSON.stringify(chatParams))
-  useSettings.setState({ chatParams })
-  syncActiveProfile({ chatParams })
+  const merged = normalizeChatParams({ ...useSettings.getState().chatParams, ...patch }) ?? {}
+  write(KEYS.chatParams, JSON.stringify(merged))
+  applyActiveProfilePatch({ chatParams: merged })
 }
 
 /** 切换配置档案：把该档案的接口与参数整体套用到当前设置 */

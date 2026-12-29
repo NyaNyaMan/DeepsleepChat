@@ -12,12 +12,18 @@ const debug = process.argv.includes('--debug')
 const variant = debug ? 'Debug' : 'Release'
 
 const run = (command, args, cwd) => {
-  const result = spawnSync(command, args, {
-    cwd,
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-    env: process.env,
-  })
+  const isWinBatch = process.platform === 'win32' && /\.(bat|cmd)$/i.test(command)
+  const result = isWinBatch
+    ? spawnSync('cmd.exe', ['/d', '/s', '/c', command, ...args], {
+        cwd,
+        stdio: 'inherit',
+        env: process.env,
+      })
+    : spawnSync(command, args, {
+        cwd,
+        stdio: 'inherit',
+        env: process.env,
+      })
   if (result.status !== 0) {
     console.error(`\n[build-apk] 失败：${command} ${args.join(' ')}`)
     process.exit(result.status ?? 1)
@@ -43,38 +49,50 @@ const ensureSigningKeystore = () => {
   }
   const keystoreDir = path.join(androidDir, 'keystore')
   const keystorePath = path.join(keystoreDir, 'demo-release.jks')
+  if (existsSync(keystorePath)) {
+    console.error(
+      `[build-apk] 检测到已有证书 ${keystorePath} 但缺少 ${propsPath}，请补齐口令配置或移除旧证书后重试。`
+    )
+    process.exit(1)
+  }
   const alias = 'demo'
   const password = randomBytes(18).toString('base64url')
   mkdirSync(keystoreDir, { recursive: true })
-  if (!existsSync(keystorePath)) {
-    const javaHome = process.env.JAVA_HOME ?? process.env.JDK_HOME ?? ''
-    const keytool = javaHome
-      ? path.join(javaHome, 'bin', process.platform === 'win32' ? 'keytool.exe' : 'keytool')
-      : 'keytool'
-    console.log('[build-apk] 未找到签名配置，生成本地演示证书 ...')
-    run(
-      keytool,
-      [
-        '-genkeypair',
-        '-keystore',
-        keystorePath,
-        '-alias',
-        alias,
-        '-keyalg',
-        'RSA',
-        '-keysize',
-        '2048',
-        '-validity',
-        '10950',
-        '-storepass',
-        password,
-        '-keypass',
-        password,
-        '-dname',
-        'CN=DeepsleepChat Demo, OU=Demo, O=Demo, L=Beijing, ST=Beijing, C=CN',
-      ],
-      root
-    )
+  const javaHome = process.env.JAVA_HOME ?? process.env.JDK_HOME ?? ''
+  const keytool = javaHome
+    ? path.join(javaHome, 'bin', process.platform === 'win32' ? 'keytool.exe' : 'keytool')
+    : 'keytool'
+  console.log('[build-apk] 未找到签名配置，生成本地演示证书 ...')
+  const keytoolResult = spawnSync(
+    keytool,
+    [
+      '-genkeypair',
+      '-keystore',
+      keystorePath,
+      '-alias',
+      alias,
+      '-keyalg',
+      'RSA',
+      '-keysize',
+      '2048',
+      '-validity',
+      '10950',
+      '-storepass:env',
+      'DEEPSLEEP_KEYSTORE_PASS',
+      '-keypass:env',
+      'DEEPSLEEP_KEYSTORE_PASS',
+      '-dname',
+      'CN=DeepsleepChat Demo, OU=Demo, O=Demo, L=Beijing, ST=Beijing, C=CN',
+    ],
+    {
+      cwd: root,
+      stdio: 'inherit',
+      env: { ...process.env, DEEPSLEEP_KEYSTORE_PASS: password },
+    }
+  )
+  if (keytoolResult.status !== 0) {
+    console.error('\n[build-apk] 生成演示证书失败')
+    process.exit(keytoolResult.status ?? 1)
   }
   writeFileSync(
     propsPath,
@@ -87,7 +105,7 @@ const ensureSigningKeystore = () => {
       `keyPassword=${password}`,
       '',
     ].join('\n'),
-    'utf8'
+    { encoding: 'utf8', mode: 0o600 }
   )
 }
 if (!debug) {

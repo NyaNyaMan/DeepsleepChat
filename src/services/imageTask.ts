@@ -1,10 +1,18 @@
+import { translate, isTranslationKey } from '../i18n/index.js'
+import { createId } from '../utils/id.js'
 import { ApiError } from './api/client.js'
 import { addArtifact } from './artifacts.js'
-import { appendImageTask, finishImageTask } from './chat/store.js'
-import { resolveImageSize, generateImage, type ImageParams } from './image.js'
+import * as db from './chat/db.js'
+import { appendImageTask, finishImageTask, type FinishedImageItem } from './chat/store.js'
+import {
+  resolveImageSize,
+  generateImage,
+  imageExtensionFromUrl,
+  type ImageParams,
+} from './image.js'
 import { refLabel, type RefImage } from './imageRefs.js'
+import { base64ToBlob, splitDataUrl } from './nativeHttp.js'
 import { useSettings } from './settings.js'
-import { translate, isTranslationKey } from '../i18n/index.js'
 
 /** 把接口错误转成界面上能看懂的一句话 */
 export const describeImageError = (error: unknown): string => {
@@ -27,8 +35,30 @@ export type ImageTaskInput = {
 }
 
 /**
+ * 将 data: URL 转为二进制 Blob 存入 imageBlobs 表，避免多兆 base64 重复塞进会话 JSON 与产物库；
+ * 远程 URL 保持原样存储。
+ */
+const persistImageOutput = async (rawUrl: string): Promise<FinishedImageItem> => {
+  const data = splitDataUrl(rawUrl)
+  const ext = imageExtensionFromUrl(rawUrl)
+  if (!data) {
+    return { url: rawUrl, ext }
+  }
+  try {
+    const blob = base64ToBlob(data.base64, data.mime)
+    const blobId = createId()
+    await db.saveImageBlob(blobId, blob)
+    return { url: '', blobId, ext }
+  } catch (error) {
+    db.reportStorageError('save generated image blob')(error)
+    // 落 Blob 失败时退回内联 URL，保证本次结果不丢失
+    return { url: rawUrl, ext }
+  }
+}
+
+/**
  * 发起一次生图：先写入会话里的「生成中」消息，再请求接口，最后把结果或错误写回同一条消息。
- * 同时把生成的图片存入产物库。
+ * 同时把生成的图片存入产物库（与会话共享同一份 Blob 原件）。
  */
 export const startImageTask = async (
   sessionId: string | null,
@@ -37,16 +67,17 @@ export const startImageTask = async (
   const { prompt, params } = input
   const size = resolveImageSize(params)
   const refs = input.refs.map((item, index) => ({ label: refLabel(index), src: item.src }))
+  const english = useSettings.getState().locale === 'en-US'
 
   const hints = [params.aspect === 'custom' ? `${size.width}×${size.height}` : params.aspect]
   if (params.count > 1) {
-    hints.push(`${params.count} 张`)
+    hints.push(english ? `${params.count} images` : `${params.count} 张`)
   }
   if (params.seed !== null) {
     hints.push(`seed ${params.seed}`)
   }
   if (params.negativePrompt.trim()) {
-    hints.push('含反向提示词')
+    hints.push(english ? 'with negative prompt' : '含反向提示词')
   }
 
   const created = appendImageTask(sessionId, {
@@ -61,11 +92,16 @@ export const startImageTask = async (
 
   try {
     const result = await generateImage({ prompt, params, refs })
-    finishImageTask(created.sessionId, created.messageId, result)
+    const items = await Promise.all(result.urls.map(persistImageOutput))
+    await finishImageTask(created.sessionId, created.messageId, {
+      items,
+      size: result.size,
+    })
     const { imageModel } = useSettings.getState()
-    for (const url of result.urls) {
+    for (const item of items) {
       void addArtifact({
-        src: url,
+        src: item.url,
+        blobId: item.blobId,
         prompt,
         size: result.size,
         model: imageModel,
@@ -75,7 +111,7 @@ export const startImageTask = async (
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('[image] task failed:', error)
-    finishImageTask(created.sessionId, created.messageId, {
+    await finishImageTask(created.sessionId, created.messageId, {
       error: describeImageError(error),
     })
   }

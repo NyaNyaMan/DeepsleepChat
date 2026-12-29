@@ -1,4 +1,6 @@
+import { useEffect } from 'react'
 import { useTranslate } from '../../i18n/index.js'
+import { pushDismissHandler } from '../base/backStack.js'
 import { IconCloseOutline16 } from '../base/icons.js'
 import { IconButton } from '../base/IconButton.js'
 import { closeSearchPanel, useSearchPanel } from './searchPanelState.js'
@@ -10,13 +12,22 @@ export const SearchPanel = () => {
   const t = useTranslate()
   const entry = useSearchPanel((state) => state.entry)
   const sources = useSearchPanel((state) => state.sources)
+  useEffect(() => {
+    if (!entry) {
+      return
+    }
+    return pushDismissHandler(() => {
+      closeSearchPanel()
+      return true
+    })
+  }, [entry])
   if (!entry) {
     return null
   }
   return (
     <aside className={styles.panel}>
       <div className={styles.header}>
-        <div role="heading" className={styles.title}>
+        <div role="heading" aria-level={2} className={styles.title}>
           {t('searchResult')}
         </div>
         <IconButton

@@ -95,9 +95,10 @@ const aliases: Record<string, string> = {
   yml: 'yaml',
 }
 
-/** 支持高亮时返回 Prism 语言名，否则返回 null */
+/** 支持高亮时返回 Prism 语言名，否则返回 null（不区分大小写） */
 export function getHighlightLang(infostring: string): string | null {
-  const lang = Object.hasOwn(aliases, infostring) ? aliases[infostring] : infostring
+  const key = infostring.trim().toLowerCase()
+  const lang = Object.hasOwn(aliases, key) ? aliases[key] : key
   return Object.hasOwn(loaders, lang) ? lang : null
 }
 

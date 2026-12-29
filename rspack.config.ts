@@ -48,6 +48,14 @@ export const createConfig = ({
     extensions: ['.tsx', '.ts', '.js'],
     // 将 .js 导入路径解析到同名 .ts、.tsx 或 .js 文件
     extensionAlias: { '.js': ['.ts', '.tsx', '.js'] },
+    // 强制 mermaid 等间接依赖复用根依赖的单一版本，避免打进双份 KaTeX 等库
+    alias: {
+      katex$: path.resolve(root, 'node_modules/katex/dist/katex.mjs'),
+      'mdast-util-find-and-replace$': path.resolve(
+        root,
+        'node_modules/mdast-util-find-and-replace/index.js'
+      ),
+    },
   },
   module: {
     // CSS Modules 使用默认导出：`import styles from './x.module.css'`
@@ -55,7 +63,17 @@ export const createConfig = ({
     generator: { 'css/module': { localIdentName: '[local]-[hash:6]' } },
     rules: [
       { test: /\.module\.css$/, type: 'css/module', use: [cssLoader] },
-      { test: /\.css$/, exclude: /\.module\.css$/, type: 'css', use: [cssLoader] },
+      {
+        test: /[\\/]katex[\\/]dist[\\/]katex\.min\.css$/,
+        type: 'css',
+        use: [cssLoader, path.resolve(root, 'scripts/katex-woff2-loader.cjs')],
+      },
+      {
+        test: /\.css$/,
+        exclude: [/\.module\.css$/, /[\\/]katex[\\/]dist[\\/]katex\.min\.css$/],
+        type: 'css',
+        use: [cssLoader],
+      },
       {
         test: /\.(j|t)sx?$/,
         exclude: /[\\/]node_modules[\\/]/,

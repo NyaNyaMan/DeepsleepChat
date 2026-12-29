@@ -1,6 +1,12 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id 'com.android.application'
 }
+
+// 从根目录 package.json 自动读取版本号，避免双处维护导致漂移
+def pkgJson = new JsonSlurper().parse(rootProject.file('../package.json'))
+def appVersionName = pkgJson.version as String
 
 // 可选：存在 keystore.properties 时用其中的证书签名 release 包。
 // 未提供时 release 包不签名（仍可用 debug 包安装）。
@@ -21,8 +27,8 @@ android {
         applicationId 'com.deepseekchat.demo'
         minSdk 26
         targetSdk 34
-        versionCode 12
-        versionName '1.5.1'
+        versionCode 13
+        versionName appVersionName
     }
 
     signingConfigs {
@@ -37,9 +43,17 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+            resValue 'string', 'app_name', 'DeepsleepChat Debug'
+        }
         release {
-            minifyEnabled false
-            shrinkResources false
+            minifyEnabled true
+            shrinkResources true
+            vcsInfo {
+                include = false
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (keystorePropertiesFile.exists()) {
                 signingConfig signingConfigs.release
             }
@@ -48,6 +62,17 @@ android {
 
     buildFeatures {
         buildConfig true
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/*.version', 'META-INF/com/android/build/gradle/**']
+        }
     }
 
     compileOptions {
@@ -63,7 +88,9 @@ android {
     }
 
     lint {
-        abortOnError false
+        abortOnError true
+        warningsAsErrors false
+        disable 'GradleDependency', 'OldTargetApi'
     }
 }
 

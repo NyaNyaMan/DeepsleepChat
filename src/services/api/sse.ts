@@ -15,8 +15,6 @@ export type ServerSentEvent = {
   lastEventId: string
 }
 
-const LINE_BREAK = /\r\n|\r|\n/g
-
 export class ServerSentEventDecoder {
   private buffer = ''
   private data = ''
@@ -29,17 +27,17 @@ export class ServerSentEventDecoder {
     this.buffer += text
     const events: ServerSentEvent[] = []
     let lineStart = 0
-    LINE_BREAK.lastIndex = 0
-    for (let match = LINE_BREAK.exec(this.buffer); match; match = LINE_BREAK.exec(this.buffer)) {
+    const lineBreak = /\r\n|\r|\n/g
+    for (let match = lineBreak.exec(this.buffer); match; match = lineBreak.exec(this.buffer)) {
       // 结尾的 CR 可能是 CRLF 的前半，等下一段再判断
-      if (match[0] === '\r' && LINE_BREAK.lastIndex === this.buffer.length) {
+      if (match[0] === '\r' && lineBreak.lastIndex === this.buffer.length) {
         break
       }
       const event = this.processLine(this.buffer.slice(lineStart, match.index))
       if (event) {
         events.push(event)
       }
-      lineStart = LINE_BREAK.lastIndex
+      lineStart = lineBreak.lastIndex
     }
     this.buffer = this.buffer.slice(lineStart)
     return events
@@ -106,6 +104,7 @@ export async function* readServerSentEvents(
   stream: ReadableStream<Uint8Array>,
   signal?: AbortSignal
 ): AsyncGenerator<ServerSentEvent> {
+  signal?.throwIfAborted()
   const reader = stream.getReader()
   const onAbort = () => {
     reader.cancel(signal?.reason).catch(() => {})
@@ -117,7 +116,9 @@ export async function* readServerSentEvents(
   let finished = false
   try {
     for (;;) {
+      signal?.throwIfAborted()
       const { done, value } = await reader.read()
+      signal?.throwIfAborted()
       if (done) {
         finished = true
         yield* decoder.push(textDecoder.decode())

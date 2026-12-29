@@ -29,8 +29,9 @@ const finish = (controller: AbortController) => {
   if (current?.controller !== controller) {
     return
   }
-  void current.context.close()
+  const { context } = current
   current = null
+  void context.close().catch(() => {})
   useReadAloud.setState({ messageId: null, status: 'idle' })
 }
 
@@ -96,15 +97,31 @@ export const toggleReadAloud = (
 
   void (async () => {
     let nextTime = 0
-    let lastSource: AudioBufferSourceNode | null = null
+    let activeSources = 0
+    let streamDone = false
     let rest = new Uint8Array(0)
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    const isCurrent = () => current?.controller === controller && !controller.signal.aborted
+    const onAbort = () => {
+      void reader?.cancel().catch(() => {})
+    }
     try {
+      if (context.state === 'suspended') {
+        void context.resume().catch(() => {})
+      }
       const stream = await synthesize(apiKey ?? '', text, ttsVoice, controller.signal)
-      const reader = stream.getReader()
-      controller.signal.addEventListener('abort', () => void reader.cancel().catch(() => {}))
+      if (!isCurrent()) {
+        return
+      }
+      reader = stream.getReader()
+      controller.signal.addEventListener('abort', onAbort, { once: true })
       for (;;) {
         const { done, value } = await reader.read()
+        if (!isCurrent()) {
+          return
+        }
         if (done) {
+          streamDone = true
           break
         }
         const bytes = new Uint8Array(rest.length + value.length)
@@ -121,24 +138,31 @@ export const toggleReadAloud = (
         source.buffer = buffer
         source.connect(context.destination)
         // 网络慢于播放时从当前时间续上，不补播过去的时间
-        nextTime = Math.max(nextTime, context.currentTime + (lastSource ? 0 : START_DELAY))
+        nextTime = Math.max(nextTime, context.currentTime + (activeSources > 0 ? 0 : START_DELAY))
+        activeSources += 1
+        source.onended = () => {
+          activeSources -= 1
+          if (streamDone && activeSources <= 0) {
+            finish(controller)
+          }
+        }
         source.start(nextTime)
         nextTime += buffer.duration
-        lastSource = source
-        if (useReadAloud.getState().status === 'loading') {
+        if (isCurrent() && useReadAloud.getState().status === 'loading') {
           useReadAloud.setState({ status: 'playing' })
         }
       }
-      if (lastSource) {
-        lastSource.onended = () => finish(controller)
-      } else {
+      if (activeSources <= 0) {
         finish(controller)
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
+      if (isCurrent()) {
         finish(controller)
         onError(error)
       }
+    } finally {
+      controller.signal.removeEventListener('abort', onAbort)
+      reader?.releaseLock()
     }
   })()
 }

@@ -9,9 +9,8 @@ import { showToast } from '../base/toastState.js'
 import styles from './Settings.module.css'
 
 /**
- * 个性化：
- * - 用户指令：自定义系统提示词，随每次请求注入
- * - 长期记忆：跨会话的用户画像，可自动学习也可手动增删
+ * 个性化：用户指令 + 长期记忆。
+ * 控件与短占位语自解释，不堆多余说明小字。
  */
 export const PersonalSettings = () => {
   const t = useTranslate()
@@ -19,7 +18,6 @@ export const PersonalSettings = () => {
   const memoryEnabled = useSettings((state) => state.memoryEnabled)
   const memories = useSettings((state) => state.memories)
 
-  // 指令在保存前只改草稿，避免每敲一个字都写一次 localStorage
   const [draft, setDraft] = useState(customInstructions)
   const [newMemory, setNewMemory] = useState('')
   const dirty = draft !== customInstructions
@@ -39,57 +37,54 @@ export const PersonalSettings = () => {
   }
 
   return (
-    <>
-      <div className={styles.cell}>
-        <div className={styles.label}>{t('customInstructionsLabel')}</div>
-        <div className={styles.description}>{t('customInstructionsDesc')}</div>
-        <div className={styles.fieldBlock}>
-          <textarea
-            className={styles.textarea}
-            rows={4}
-            value={draft}
-            placeholder={t('customInstructionsPlaceholder')}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-          <div className={styles.actions}>
-            <Button variant="primary" size="m" disabled={!dirty} onClick={commitInstructions}>
-              {t('customInstructionsSave')}
-            </Button>
-          </div>
+    <div className={styles.sectionStack}>
+      <section className={styles.sectionBlock}>
+        <div className={styles.headerRow}>
+          <div className={styles.label}>{t('customInstructionsLabel')}</div>
+          <Button
+            variant={dirty ? 'primary' : 'outlined'}
+            size="s"
+            disabled={!dirty}
+            onClick={commitInstructions}
+          >
+            {t('customInstructionsSave')}
+          </Button>
         </div>
-      </div>
+        <textarea
+          className={styles.textarea}
+          rows={4}
+          value={draft}
+          placeholder={t('customInstructionsPlaceholder')}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </section>
 
-      <div className={styles.cell}>
-        <div className={styles.row}>
-          <div className={styles.text}>
-            <div className={styles.label}>{t('memoryTitle')}</div>
+      <section className={styles.sectionBlock}>
+        <div className={styles.headerRow}>
+          <div className={styles.label}>{t('memoryTitle')}</div>
+          <div className={styles.headerActions}>
+            {memories.length > 0 ? (
+              <button
+                type="button"
+                className={styles.memoryClear}
+                onClick={() => {
+                  clearMemories()
+                  showToast({ key: 'memoryCleared' })
+                }}
+              >
+                {t('memoryClear')}
+              </button>
+            ) : null}
+            <label className={styles.switch}>
+              <input
+                type="checkbox"
+                checked={memoryEnabled}
+                onChange={(event) => setMemoryEnabled(event.target.checked)}
+              />
+              <span className={styles.switchTrack} />
+              {t('memoryEnabledLabel')}
+            </label>
           </div>
-          <label className={styles.switch}>
-            <input
-              type="checkbox"
-              checked={memoryEnabled}
-              onChange={(event) => setMemoryEnabled(event.target.checked)}
-            />
-            <span className={styles.switchTrack} />
-            {t('memoryEnabledLabel')}
-          </label>
-        </div>
-
-        <div className={styles.memoryList}>
-          {memories.length === 0 ? (
-            <div className={styles.memoryEmpty}>{t('memoryEmpty')}</div>
-          ) : (
-            memories.map((item) => (
-              <div key={item.id} className={styles.memoryItem}>
-                <span className={styles.memoryText}>{item.text}</span>
-                <IconButton
-                  icon={<IconCloseOutline16 />}
-                  tooltip={t('delete')}
-                  onClick={() => removeMemory(item.id)}
-                />
-              </div>
-            ))
-          )}
         </div>
 
         <div className={styles.memoryAdd}>
@@ -99,7 +94,7 @@ export const PersonalSettings = () => {
             placeholder={t('memoryPlaceholder')}
             onChange={(event) => setNewMemory(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault()
                 submitMemory()
               }
@@ -110,22 +105,21 @@ export const PersonalSettings = () => {
           </Button>
         </div>
 
-        <div className={styles.memoryFooter}>
-          <span className={styles.memoryHint}>{t('memoryHint')}</span>
-          {memories.length > 0 ? (
-            <button
-              type="button"
-              className={styles.memoryClear}
-              onClick={() => {
-                clearMemories()
-                showToast({ key: 'memoryCleared' })
-              }}
-            >
-              {t('memoryClear')}
-            </button>
-          ) : null}
-        </div>
-      </div>
-    </>
+        {memories.length > 0 ? (
+          <div className={styles.memoryList}>
+            {memories.map((item) => (
+              <div key={item.id} className={styles.memoryItem}>
+                <span className={styles.memoryText}>{item.text}</span>
+                <IconButton
+                  icon={<IconCloseOutline16 />}
+                  tooltip={t('delete')}
+                  onClick={() => removeMemory(item.id)}
+                />
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </section>
+    </div>
   )
 }

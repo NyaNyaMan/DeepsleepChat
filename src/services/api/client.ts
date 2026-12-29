@@ -1,4 +1,5 @@
 import { translate, type TranslationMessage } from '../../i18n/index.js'
+import { httpStream, httpText, readErrorMessage } from '../nativeHttp.js'
 import { useSettings, type ChatParams } from '../settings.js'
 import { readMessageEvent } from './parseEvent.js'
 import { resolveEndpoint, type ResolvedEndpoint } from './providers.js'
@@ -10,6 +11,7 @@ import type {
   FilePurpose,
   MessageParam,
   MessageStreamEvent,
+  StopReason,
 } from './types.js'
 
 /** 主模型的自定义参数：协议里的字段名不同，这里统一映射 */
@@ -21,6 +23,8 @@ const chatParamBody = (params: ChatParams): Record<string, number> => ({
 
 /** 引用 Files API 上传的图片、调用 Anthropic 兼容 Files API 时必须携带 */
 const FILES_BETA = 'files-api-2025-04-14'
+/** 标准 Anthropic 网关必需的版本头，DeepSeek Anthropic 兼容端亦接受 */
+const ANTHROPIC_VERSION = '2023-06-01'
 
 export type ApiErrorKind =
   /** 非 2xx 响应 */
@@ -54,22 +58,33 @@ const isErrorBody = (value: unknown): value is ApiErrorBody =>
   'error' in value &&
   typeof (value as ApiErrorBody).error?.message === 'string'
 
+const errorFromText = (
+  text: string,
+  status: number,
+  kind: 'http' | 'protocol' = 'http',
+  fallback = ''
+): ApiError => {
+  let message = text || fallback
+  try {
+    const body: unknown = JSON.parse(text)
+    if (isErrorBody(body)) {
+      message = body.error.message
+    } else {
+      message = readErrorMessage(text, fallback || `HTTP ${status}`)
+    }
+  } catch {
+    // 非 JSON 响应体直接展示原文
+  }
+  return new ApiError(kind, message, status)
+}
+
 const readErrorResponse = async (
   response: Response,
   kind: 'http' | 'protocol' = 'http',
   fallback = response.statusText
 ): Promise<ApiError> => {
   const text = await response.text().catch(() => '')
-  let message = text || fallback
-  try {
-    const body: unknown = JSON.parse(text)
-    if (isErrorBody(body)) {
-      message = body.error.message
-    }
-  } catch {
-    // 非 JSON 响应体直接展示原文
-  }
-  return new ApiError(kind, message, response.status)
+  return errorFromText(text, response.status, kind, fallback)
 }
 
 export const request = async (url: string, init: RequestInit): Promise<Response> => {
@@ -91,21 +106,33 @@ export const request = async (url: string, init: RequestInit): Promise<Response>
 const anthropicHeaders = (apiKey: string, beta: boolean): Record<string, string> => ({
   // DeepSeek 兼容接口的鉴权方式，也可使用 Authorization: Bearer。
   'x-api-key': apiKey,
+  'anthropic-version': ANTHROPIC_VERSION,
   // Files API 和通过 file_id 引用图片时必传；纯文本聊天无需携带。
   ...(beta ? { 'anthropic-beta': FILES_BETA } : {}),
 })
 
-/** 用 GET /models 校验 API Key（不产生费用）；第三方接口没有统一校验端时直接跳过 */
+/** 用 GET /models 校验 API Key（不产生费用）；安卓端走原生桥避开 CORS */
 export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promise<void> => {
   const { modelsUrl } = resolveEndpoint()
   if (!modelsUrl) {
     return
   }
-  await request(modelsUrl, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${apiKey}` },
-    signal,
-  })
+  let response
+  try {
+    response = await httpText(modelsUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal,
+    })
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error
+    }
+    throw new ApiError('network', error instanceof Error ? error.message : String(error))
+  }
+  if (!response.ok) {
+    throw errorFromText(response.text, response.status, 'http', `HTTP ${response.status}`)
+  }
 }
 
 /**
@@ -157,8 +184,7 @@ const hasFile = (body: CreateMessageRequest) =>
 
 /**
  * 对话流式接口：按当前接口配置分发到 Anthropic 兼容或 OpenAI 兼容实现。
- * 两者都产出同一套 MessageStreamEvent，上层渲染与会话逻辑不需要区分。
- * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
+ * 安卓端走原生 SSE 代理避开 CORS；浏览器端走 fetch。
  */
 export async function* streamMessage(
   apiKey: string,
@@ -173,33 +199,61 @@ export async function* streamMessage(
   yield* streamAnthropicCompatible(apiKey, body, signal, endpoint)
 }
 
-/** DeepSeek 的 Anthropic 兼容接口：直接透传流式事件 */
+/** 非官方 Anthropic 网关过滤 DeepSeek 专有字段（latest_reminder / safety_check / deepseek 工具等） */
+const buildAnthropicPayload = (body: CreateMessageRequest, endpoint: ResolvedEndpoint) => {
+  const params = chatParamBody(useSettings.getState().chatParams)
+  if (endpoint.filesBase !== null) {
+    return {
+      ...body,
+      model: endpoint.model,
+      stream: true,
+      ...params,
+    }
+  }
+  const messages = body.messages.filter((message) => message.role !== 'latest_reminder')
+  return {
+    model: endpoint.model,
+    system: body.system,
+    messages,
+    max_tokens: params.max_tokens ?? 4096,
+    stream: true,
+    ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+    ...(params.top_p !== undefined ? { top_p: params.top_p } : {}),
+  }
+}
+
+/** DeepSeek / Anthropic 兼容流式接口 */
 async function* streamAnthropicCompatible(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
   endpoint: ResolvedEndpoint
 ): AsyncGenerator<MessageStreamEvent> {
-  const response = await request(endpoint.chatUrl, {
-    method: 'POST',
-    headers: {
-      ...anthropicHeaders(apiKey, hasFile(body)),
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({
-      ...body,
-      model: endpoint.model,
-      stream: true,
-      ...chatParamBody(useSettings.getState().chatParams),
-    }),
-    signal,
-  })
-  const contentType = response.headers.get('Content-Type') ?? ''
-  if (!response.body || !contentType.includes('text/event-stream')) {
-    throw await readErrorResponse(response, 'protocol', '')
+  let response
+  try {
+    response = await httpStream(endpoint.chatUrl, {
+      method: 'POST',
+      headers: {
+        ...anthropicHeaders(apiKey, endpoint.filesBase !== null && hasFile(body)),
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(buildAnthropicPayload(body, endpoint)),
+      signal,
+    })
+  } catch (error) {
+    if (signal.aborted) {
+      throw error
+    }
+    throw new ApiError('network', error instanceof Error ? error.message : String(error))
   }
-  for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
+  if (!response.ok) {
+    throw errorFromText(await response.readText(), response.status, 'http', `HTTP ${response.status}`)
+  }
+  if (!response.stream || !response.contentType.toLowerCase().includes('text/event-stream')) {
+    throw errorFromText(await response.readText(), response.status, 'protocol', '')
+  }
+  for await (const { event: eventName, data } of readServerSentEvents(response.stream, signal)) {
     let payload: unknown
     try {
       payload = JSON.parse(data)
@@ -233,10 +287,28 @@ type OpenAiMessage = { role: 'system' | 'user' | 'assistant'; content: string }
 
 type OpenAiStreamChunk = {
   choices?: {
-    delta?: { content?: string | null; reasoning_content?: string | null }
+    delta?: {
+      content?: string | null
+      reasoning_content?: string | null
+      reasoning?: string | null
+    }
     finish_reason?: string | null
   }[]
   error?: { message?: string }
+}
+
+const mapOpenAiFinishReason = (reason: string): StopReason => {
+  switch (reason) {
+    case 'length':
+      return 'max_tokens'
+    case 'content_filter':
+      return 'refusal'
+    case 'tool_calls':
+    case 'function_call':
+      return 'tool_use'
+    default:
+      return 'end_turn'
+  }
 }
 
 /**
@@ -281,24 +353,34 @@ async function* streamOpenAiCompatible(
   signal: AbortSignal,
   endpoint: ResolvedEndpoint
 ): AsyncGenerator<MessageStreamEvent> {
-  const response = await request(endpoint.chatUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({
-      model: endpoint.model,
-      messages: toOpenAiMessages(body),
-      stream: true,
-      ...chatParamBody(useSettings.getState().chatParams),
-    }),
-    signal,
-  })
-  const contentType = response.headers.get('Content-Type') ?? ''
-  if (!response.body || !contentType.includes('text/event-stream')) {
-    throw await readErrorResponse(response, 'protocol', '')
+  let response
+  try {
+    response = await httpStream(endpoint.chatUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        model: endpoint.model,
+        messages: toOpenAiMessages(body),
+        stream: true,
+        ...chatParamBody(useSettings.getState().chatParams),
+      }),
+      signal,
+    })
+  } catch (error) {
+    if (signal.aborted) {
+      throw error
+    }
+    throw new ApiError('network', error instanceof Error ? error.message : String(error))
+  }
+  if (!response.ok) {
+    throw errorFromText(await response.readText(), response.status, 'http', `HTTP ${response.status}`)
+  }
+  if (!response.stream || !response.contentType.toLowerCase().includes('text/event-stream')) {
+    throw errorFromText(await response.readText(), response.status, 'protocol', '')
   }
 
   yield {
@@ -312,7 +394,11 @@ async function* streamOpenAiCompatible(
   } as MessageStreamEvent
 
   const openBlocks = new Map<'thinking' | 'text', number>()
+  const closedBlocks = new Set<number>()
   let nextIndex = 0
+  let sawDone = false
+  let finishReason: string | null = null
+
   const openBlock = (kind: 'thinking' | 'text'): number => {
     const existing = openBlocks.get(kind)
     if (existing !== undefined) {
@@ -323,8 +409,9 @@ async function* streamOpenAiCompatible(
     return index
   }
 
-  for await (const { data } of readServerSentEvents(response.body, signal)) {
+  for await (const { data } of readServerSentEvents(response.stream, signal)) {
     if (data === '[DONE]') {
+      sawDone = true
       break
     }
     let payload: OpenAiStreamChunk
@@ -336,11 +423,19 @@ async function* streamOpenAiCompatible(
     if (payload.error?.message) {
       throw new ApiError('stream', payload.error.message)
     }
-    const delta = payload.choices?.[0]?.delta
+    const choice = payload.choices?.[0]
+    if (!choice) {
+      continue
+    }
+    if (choice.finish_reason) {
+      finishReason = choice.finish_reason
+    }
+    const delta = choice.delta
     if (!delta) {
       continue
     }
-    if (delta.reasoning_content) {
+    const reasoning = delta.reasoning_content ?? delta.reasoning
+    if (reasoning) {
       const fresh = !openBlocks.has('thinking')
       const index = openBlock('thinking')
       if (fresh) {
@@ -353,10 +448,16 @@ async function* streamOpenAiCompatible(
       yield {
         type: 'content_block_delta',
         index,
-        delta: { type: 'thinking_delta', thinking: delta.reasoning_content },
+        delta: { type: 'thinking_delta', thinking: reasoning },
       } as MessageStreamEvent
     }
     if (delta.content) {
+      // 正文开始输出时立刻结束 thinking 块，确保「已思考 X 秒」不把正文耗时算进去
+      const thinkingIndex = openBlocks.get('thinking')
+      if (thinkingIndex !== undefined && !closedBlocks.has(thinkingIndex)) {
+        closedBlocks.add(thinkingIndex)
+        yield { type: 'content_block_stop', index: thinkingIndex } as MessageStreamEvent
+      }
       const fresh = !openBlocks.has('text')
       const index = openBlock('text')
       if (fresh) {
@@ -374,9 +475,26 @@ async function* streamOpenAiCompatible(
     }
   }
 
+  signal.throwIfAborted()
+
   for (const index of openBlocks.values()) {
-    yield { type: 'content_block_stop', index } as MessageStreamEvent
+    if (!closedBlocks.has(index)) {
+      closedBlocks.add(index)
+      yield { type: 'content_block_stop', index } as MessageStreamEvent
+    }
   }
+
+  // 既没有 [DONE] 也没有 finish_reason，说明连接中途意外断开
+  if (!sawDone && !finishReason) {
+    throw new ApiError('interrupted', '')
+  }
+
+  yield {
+    type: 'message_delta',
+    delta: {
+      stop_reason: mapOpenAiFinishReason(finishReason ?? 'stop'),
+    },
+  } as MessageStreamEvent
   yield { type: 'message_stop' } as MessageStreamEvent
 }
 
@@ -384,7 +502,7 @@ async function* streamOpenAiCompatible(
 
 /**
  * 一次性补全（不流式）：长期记忆抽取、生图提示词润色这类内部调用使用。
- * 非 DeepSeek 接口同样可用，按当前协议发送。
+ * 安卓端走原生 httpText 避开 CORS，浏览器端走普通 fetch。
  */
 export const completeText = async (
   apiKey: string,
@@ -397,21 +515,32 @@ export const completeText = async (
 ): Promise<string> => {
   const endpoint = resolveEndpoint()
   if (endpoint.protocol === 'anthropic') {
-    const response = await request(endpoint.chatUrl, {
-      method: 'POST',
-      headers: {
-        ...anthropicHeaders(apiKey, false),
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: endpoint.model,
-        system,
-        max_tokens: maxTokens,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-      signal,
-    })
-    const body = (await response.json()) as { content?: { type?: string; text?: string }[] }
+    let response
+    try {
+      response = await httpText(endpoint.chatUrl, {
+        method: 'POST',
+        headers: {
+          ...anthropicHeaders(apiKey, false),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: endpoint.model,
+          system,
+          max_tokens: maxTokens,
+          messages: [{ role: 'user', content: prompt }],
+        }),
+        signal,
+      })
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error
+      }
+      throw new ApiError('network', error instanceof Error ? error.message : String(error))
+    }
+    if (!response.ok) {
+      throw errorFromText(response.text, response.status, 'http', `HTTP ${response.status}`)
+    }
+    const body = JSON.parse(response.text) as { content?: { type?: string; text?: string }[] }
     return (body.content ?? [])
       .filter((block) => block.type === 'text' && typeof block.text === 'string')
       .map((block) => block.text)
@@ -419,23 +548,34 @@ export const completeText = async (
       .trim()
   }
 
-  const response = await request(endpoint.chatUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: endpoint.model,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: maxTokens,
-    }),
-    signal,
-  })
-  const body = (await response.json()) as {
+  let response
+  try {
+    response = await httpText(endpoint.chatUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: endpoint.model,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: prompt },
+        ],
+        max_tokens: maxTokens,
+      }),
+      signal,
+    })
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error
+    }
+    throw new ApiError('network', error instanceof Error ? error.message : String(error))
+  }
+  if (!response.ok) {
+    throw errorFromText(response.text, response.status, 'http', `HTTP ${response.status}`)
+  }
+  const body = JSON.parse(response.text) as {
     choices?: { message?: { content?: string } }[]
   }
   return (body.choices?.[0]?.message?.content ?? '').trim()

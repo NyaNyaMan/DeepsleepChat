@@ -3,6 +3,7 @@ import { useTranslate } from '../../i18n/index.js'
 import { addRefs } from '../../services/imageRefs.js'
 import type { ImagePart } from '../../services/chat/types.js'
 import { showToast } from '../base/toastState.js'
+import { resolveImageAsRefSrc, useImageSource } from '../image/useImageSource.js'
 import styles from './GeneratedImage.module.css'
 
 /** 生成中：显示已用时长，让用户知道任务还在跑 */
@@ -24,17 +25,34 @@ const Elapsed = ({ startedAt }: { startedAt?: number }) => {
 export const GeneratedImage = ({ block, sessionId }: { block: ImagePart; sessionId: string }) => {
   const t = useTranslate()
   const status = block.status ?? 'done'
+  const src = useImageSource(block.url, block.blobId)
 
   const save = () => {
+    if (!src) {
+      return
+    }
     const link = document.createElement('a')
-    link.href = block.url
+    link.href = src
     link.download = block.fileName ?? `deepsleepchat-${Date.now()}.png`
     link.click()
   }
 
   const useAsRef = () => {
-    addRefs(sessionId, [{ name: block.prompt.slice(0, 20) || 'reference', src: block.url }])
-    showToast({ key: 'artifactsAdded' })
+    void (async () => {
+      try {
+        const refSrc = await resolveImageAsRefSrc(block.url, block.blobId)
+        if (!refSrc) {
+          showToast({ key: 'imageRefUnreadable' })
+          return
+        }
+        const added = addRefs(sessionId, [
+          { name: block.prompt.slice(0, 20) || 'reference', src: refSrc },
+        ])
+        showToast({ key: added > 0 ? 'artifactsAdded' : 'imageRefLimit' })
+      } catch {
+        showToast({ key: 'imageRefUnreadable' })
+      }
+    })()
   }
 
   if (status === 'pending') {
@@ -65,7 +83,15 @@ export const GeneratedImage = ({ block, sessionId }: { block: ImagePart; session
 
   return (
     <figure className={styles.figure}>
-      <img className={styles.image} src={block.url} alt={block.prompt} loading="lazy" />
+      {src ? (
+        <img
+          className={styles.image}
+          src={src}
+          alt={block.prompt}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+        />
+      ) : null}
       <figcaption className={styles.caption}>
         <span className={styles.prompt} title={block.prompt}>
           {block.prompt}

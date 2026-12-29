@@ -70,24 +70,38 @@ const parseVersionCode = (body: string): number | null => {
   return matched ? Number(matched[1]) : null
 }
 
-const toNumbers = (value: string) =>
-  value
-    .replace(/^v/i, '')
-    .split(/[.\-+]/)
-    .map((part) => Number.parseInt(part, 10) || 0)
+const parseSemver = (value: string) => {
+  const cleaned = value.trim().replace(/^v/i, '').split('+')[0] ?? ''
+  const dashIndex = cleaned.indexOf('-')
+  const corePart = dashIndex === -1 ? cleaned : cleaned.slice(0, dashIndex)
+  const prePart = dashIndex === -1 ? '' : cleaned.slice(dashIndex + 1)
+  const core = corePart.split('.').map((part) => Number.parseInt(part, 10) || 0)
+  return { core, pre: prePart }
+}
 
-/** 没有 versionCode 时退回比较版本号，如 v1.5.0 与 1.4.1 */
-const isNewerTag = (tag: string, local: string): boolean => {
-  const remote = toNumbers(tag)
-  const mine = toNumbers(local)
-  for (let i = 0; i < Math.max(remote.length, mine.length); i += 1) {
-    const a = remote[i] ?? 0
-    const b = mine[i] ?? 0
+/** 没有 versionCode 时退回比较 SemVer 版本号：正式版高于同版本的预发布版（1.5.1 > 1.5.1-beta.1） */
+export const isNewerTag = (tag: string, local: string): boolean => {
+  const remote = parseSemver(tag)
+  const mine = parseSemver(local)
+  const len = Math.max(remote.core.length, mine.core.length)
+  for (let i = 0; i < len; i += 1) {
+    const a = remote.core[i] ?? 0
+    const b = mine.core[i] ?? 0
     if (a !== b) {
       return a > b
     }
   }
-  return false
+  // 主版本号相同：正式版 > 预发布版
+  if (remote.pre === mine.pre) {
+    return false
+  }
+  if (!remote.pre) {
+    return true
+  }
+  if (!mine.pre) {
+    return false
+  }
+  return remote.pre.localeCompare(mine.pre, undefined, { numeric: true }) > 0
 }
 
 type ReleaseAsset = { name?: string; browser_download_url?: string }
